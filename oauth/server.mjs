@@ -155,12 +155,14 @@ provider.use(async (ctx, next) => {
   await next();
 });
 
-function page(res, title, content, status = 200) {
+function page(res, title, content, status = 200, callback) {
+  const formAction = callback ? "'self' " + callback : "'self'";
   res.writeHead(status, {
     'Content-Type': 'text/html; charset=utf-8',
     'Cache-Control': 'no-store',
-    'Content-Security-Policy': "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
-    'Referrer-Policy': 'no-referrer',
+    'Content-Security-Policy': `default-src 'none'; form-action ${formAction}; frame-ancestors 'none'; base-uri 'none'`,
+    // A same-origin form POST needs its Origin header for the CSRF check.
+    'Referrer-Policy': 'same-origin',
     'X-Content-Type-Options': 'nosniff',
   });
   res.end(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
@@ -186,17 +188,18 @@ async function ownerInteraction(req, res) {
     return page(res, 'Sign-in expired', 'Return to your AI app and start again.', 400);
   }
   const { prompt, params, session, grantId } = interaction;
+  const callback = clientRedirects.get(params.client_id);
   const clientName = params.client_id.startsWith('https://claude.ai/') ? 'Claude' : 'ChatGPT';
   if (req.method === 'GET') {
     if (prompt.name === 'login') {
       return page(res, 'Sign in to Vault Zeta', `<p>Continue to connect ${clientName}.</p><form method="post">
 <label>Vault Zeta owner password <input name="password" type="password" autocomplete="current-password"
-required autofocus></label> <button>Sign in</button></form>`);
+required autofocus></label> <button>Sign in</button></form>`, 200, callback);
     }
     if (prompt.name === 'consent' && session?.accountId === account) {
       return page(res, `Connect ${clientName}`, '<p>Allow this app to read memories and mission context from the staging vault.</p>'
         + '<form method="post"><button name="action" value="allow">Allow read access</button> '
-        + '<button name="action" value="deny">Cancel</button></form>');
+        + '<button name="action" value="deny">Cancel</button></form>', 200, callback);
     }
   }
   if (req.method === 'POST') {
