@@ -332,6 +332,7 @@ def connect_page(request: Request) -> HTMLResponse:
     if not url:
         return layout("Connect", "connect", '<h1>Connect</h1><p>The hosted MCP URL is not configured.</p>')
     configured = request.app.state.mcp_token_file is not None
+    oauth_url = request.app.state.mcp_oauth_url
     cards = "".join(
         f'<section class="panel"><h2>{title}</h2><p class="empty">{steps}</p>'
         f'<div class="actions">{prompt_button(client, url)}'
@@ -340,28 +341,47 @@ def connect_page(request: Request) -> HTMLResponse:
         f'<a href="{docs}">Setup guide</a></div></section>'
         for client, (title, steps, docs) in CLIENTS.items()
     )
+    oauth_panel = ""
+    claude_setup = (
+        '<p class="empty">In Customize → Connectors, add a custom web connector using the URL above. '
+        'Select No sign in, then add an Authorization request header with the copied value.</p>'
+        f'<div class="actions">{prompt_button("claude-web", url)}'
+        '<button type="button" class="secondary" data-client="header"'
+        f'{" disabled" if not configured else ""}>Copy header value</button></div>'
+    )
+    chatgpt_setup = "Connecting this private vault in ChatGPT requires MCP OAuth. OAuth setup is pending."
+    if oauth_url:
+        oauth_panel = (
+            f'<section class="panel endpoint"><h2>OAuth MCP URL</h2><code id="oauth-url">{escape(oauth_url)}</code>'
+            '<div class="actions"><button type="button" data-copy-url="oauth-url">Copy OAuth URL</button></div>'
+            '<p class="empty">Sign in with your Vault Zeta owner password and approve read access.</p></section>'
+        )
+        claude_setup = (
+            '<p class="empty">Add a custom web connector with the OAuth MCP URL. '
+            "Choose OAuth and Claude’s OAuth client (CIMD), then connect and approve read access.</p>"
+        )
+        chatgpt_setup = (
+            "Add a custom MCP server with the OAuth MCP URL in an eligible workspace. "
+            "Choose OAuth and Client ID Metadata Documents (CIMD), then connect and approve read access."
+        )
     return layout("Connect", "connect", (
         '<h1>Connect an app</h1><p class="lead">Copy the setup prompt for your app and paste it into its chat. '
         'If the app needs a token, enter it in private settings.</p>'
         f'<section class="panel endpoint"><h2>MCP server URL</h2><code id="mcp-url">{escape(url)}</code>'
-        '<div class="actions"><button type="button" data-copy-url>Copy URL</button>'
+        '<div class="actions"><button type="button" data-copy-url="mcp-url">Copy URL</button>'
         f'<button type="button" class="secondary" data-client="token"{" disabled" if not configured else ""}>'
         'Copy bearer token</button></div>'
         '<p class="empty">For other apps, use this URL with Streamable HTTP and a Bearer authorization header. '
         'The token grants access to the whole vault. Keep copied configurations private.</p>'
         + ('' if configured else '<p>The dashboard has no configured MCP credential.</p>')
-        + '</section><p role="status" id="copy-status" class="copy-status"></p>'
+        + f'</section>{oauth_panel}<p role="status" id="copy-status" class="copy-status"></p>'
         + f'<div class="panels">{cards}'
         '<section class="panel"><h2>Claude web and desktop</h2>'
-        '<p class="empty">In Customize → Connectors, add a custom web connector using the URL above. '
-        'Select No sign in, then add an Authorization request header with the copied value.</p>'
-        f'<div class="actions">{prompt_button("claude-web", url)}'
-        '<button type="button" class="secondary" data-client="header"'
-        f'{" disabled" if not configured else ""}>Copy header value</button>'
+        f'{claude_setup}<div class="actions">'
         '<a href="https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp">'
         'Setup guide</a></div></section>'
         '<section class="panel"><h2>ChatGPT</h2>'
-        '<p class="empty">Connecting this private vault in ChatGPT requires MCP OAuth. OAuth setup is pending.</p>'
+        f'<p class="empty">{chatgpt_setup}</p>'
         '<div class="actions"><a href="https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt">'
         'ChatGPT setup guide</a></div></section>'
         '<section class="panel"><h2>Other MCP clients</h2>'
@@ -407,12 +427,14 @@ async def connect_copy(request: Request) -> JSONResponse:
 
 def create_dashboard(
     path: str | Path, *, username: str, password: str, mcp_url: str | None = None,
-    mcp_token_file: Path | None = None,
+    mcp_token_file: Path | None = None, mcp_oauth_url: str | None = None,
 ) -> Starlette:
     if not username or ":" in username or len(password) < 24:
         raise ValueError("Configure an owner username and a dashboard password of at least 24 characters")
-    if mcp_url is not None:
-        parsed_url = urlsplit(mcp_url)
+    for url in (mcp_url, mcp_oauth_url):
+        if url is None:
+            continue
+        parsed_url = urlsplit(url)
         if (parsed_url.scheme != "https" or not parsed_url.hostname or parsed_url.username is not None
                 or parsed_url.query or parsed_url.fragment):
             raise ValueError("Configure a public HTTPS MCP URL without user information or query parameters")
@@ -447,6 +469,7 @@ def create_dashboard(
     )
     app.state.mcp_url = mcp_url
     app.state.mcp_token_file = mcp_token_file
+    app.state.mcp_oauth_url = mcp_oauth_url
     app.add_middleware(OwnerAccess, credential=base64.b64encode(f"{username}:{password}".encode()))
     return app
 
@@ -459,12 +482,13 @@ def main() -> None:
     parser.add_argument("--username", required=True)
     parser.add_argument("--password-file", type=Path, required=True)
     parser.add_argument("--mcp-url")
+    parser.add_argument("--mcp-oauth-url")
     parser.add_argument("--mcp-token-file", type=Path)
     parser.add_argument("--port", type=int, default=14873)
     args = parser.parse_args()
     app = create_dashboard(
         args.db, username=args.username, password=args.password_file.read_text().strip(),
-        mcp_url=args.mcp_url, mcp_token_file=args.mcp_token_file,
+        mcp_url=args.mcp_url, mcp_token_file=args.mcp_token_file, mcp_oauth_url=args.mcp_oauth_url,
     )
     uvicorn.run(app, host="127.0.0.1", port=args.port, access_log=False)
 

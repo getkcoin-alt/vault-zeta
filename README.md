@@ -184,7 +184,32 @@ Use **Copy setup prompt** to ask a coding agent to configure the connection and
 verify that it can discover Vault Zeta tools. The prompt includes the endpoint and
 client-specific steps. Provide authentication through the client's private settings,
 an environment variable, or a user-only token file.
-ChatGPT custom apps require a compatible OAuth issuer for this protected endpoint.
+Set `--mcp-oauth-url` to show the hosted OAuth URL and setup instructions for
+ChatGPT and Claude Desktop once the endpoint is configured.
+
+### Owner OAuth for hosted MCP
+
+The OAuth endpoint exposes read-only recall and mission tools over Streamable
+HTTP. It uses a separate MCP process with a read-only vault connection and
+validates access tokens against the issuer, audience, owner, and `vault:read`
+scope. The bearer-token endpoint continues to serve existing coding clients.
+
+The `oauth/` issuer uses Node.js 24 and `npm ci`. Run it behind your HTTPS
+reverse proxy with `VAULT_ZETA_OAUTH_ISSUER` set to the public HTTPS origin,
+`STATE_DIRECTORY` set to its private persistent state directory, and
+`CREDENTIALS_DIRECTORY` containing `owner-password`, `cookie-key`, and the
+private RSA `signing-key` in JWK format. Keep the signing key, cookie key, state,
+and dashboard owner password in private host storage. Forward `/oauth/` and
+the issuer's discovery documents to the issuer. Set the forwarded host and
+protocol at the proxy.
+
+Run the read-only MCP process with its existing `VAULT_ZETA_DB` path,
+`--transport streamable-http`, `--oauth-issuer`, `--oauth-resource`, and
+`--oauth-public-key` pointing to the matching public JWK. Serve its MCP
+transport at `/mcp/oauth` and forward protected resource discovery to that
+same process. A successful connection uses the hosted owner account and grants
+only `vault:read`. Claude and ChatGPT use their published CIMD clients with
+PKCE. Use the OAuth endpoint URL when creating the custom connector.
 
 ### Available MCP Tools:
 

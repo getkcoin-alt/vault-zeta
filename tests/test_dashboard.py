@@ -125,3 +125,20 @@ def test_connect_only_returns_credentials_to_the_owner_on_an_explicit_same_origi
             }
             token_file.unlink()
             assert client.post(copy_route, json={"client": "token"}, headers=headers).status_code == 503
+
+
+def test_connect_page_shows_the_configured_oauth_endpoint(tmp_path):
+    database = tmp_path / "vault.db"
+    origin = "https://vault.example.test"
+    with VaultZetaStore(database):
+        app = create_dashboard(
+            database, username=LOGIN[0], password=LOGIN[1],
+            mcp_url=origin + "/mcp", mcp_oauth_url=origin + "/mcp/oauth",
+        )
+        with TestClient(app, base_url=origin) as client:
+            page = client.get("/dashboard/connect", auth=LOGIN)
+            assert page.status_code == 200
+            assert f'<code id="oauth-url">{origin}/mcp/oauth</code>' in page.text
+            assert 'data-copy-url="oauth-url"' in page.text
+            assert "approve read access" in page.text
+            assert "CIMD" in page.text
