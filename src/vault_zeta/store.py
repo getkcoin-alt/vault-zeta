@@ -219,7 +219,7 @@ class VaultZetaStore:
     def _upgrade_memory_schema(self) -> None:
         columns = {
             "lifecycle": "TEXT NOT NULL DEFAULT 'active' CHECK(lifecycle IN ('active','archived','deleted'))",
-            "importance": "REAL NOT NULL DEFAULT 0.5 CHECK(importance BETWEEN 0 AND 1)",
+            "importance": "REAL NOT NULL DEFAULT 0 CHECK(importance BETWEEN 0 AND 1)",
             "tags_json": "TEXT NOT NULL DEFAULT '[]'",
             "expires_at": "TEXT",
             "fact_key": "TEXT",
@@ -230,6 +230,10 @@ class VaultZetaStore:
             for name, declaration in columns.items():
                 if name not in existing:
                     self.db.execute(f"ALTER TABLE memories ADD COLUMN {name} {declaration}")
+            if "importance" not in existing:
+                # SQLite 3.45 can reject a fractional DEFAULT during ALTER's constraint
+                # scan on populated tables. Backfill the normal value in this transaction.
+                self.db.execute("UPDATE memories SET importance = 0.5")
             self.db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_memories_fact ON memories(scope, fact_key) WHERE fact_key IS NOT NULL"
             )

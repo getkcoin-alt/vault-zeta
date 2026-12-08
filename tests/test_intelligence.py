@@ -379,6 +379,7 @@ def test_old_database_migration_and_atomic_bundle_abort(tmp_path):
         assert reader.search("historic")[0].state == "unverified"
         with VaultZetaStore(path) as store:
             assert store.search("historic")[0].id == "old-id"
+            assert store.get_memory("old-id").importance == 0.5
             with store.write_transaction():
                 store.db.execute("UPDATE memories SET lifecycle = 'archived' WHERE id = 'old-id'")
             assert reader.search("historic") == []
