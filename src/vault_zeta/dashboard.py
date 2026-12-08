@@ -122,7 +122,7 @@ def memories_list(memories: list[MemoryRecord], empty: str) -> str:
         f'<li><a href="{link("memory", id=memory.id)}">{escape(memory.content[:140])}'
         f'{"…" if len(memory.content) > 140 else ""}</a>'
         f'<span>{escape(memory.kind)} · {escape(memory.scope)}'
-        f'{" · Superseded" if memory.superseded_by else " · Stale" if memory.stale else ""}</span></li>'
+        f' · {escape(memory.state.title())}</span></li>'
         for memory in memories
     ) + "</ul>"
 
@@ -162,7 +162,7 @@ def memories(request: Request) -> HTMLResponse:
         f'<label>Search memories<input name="q" type="search" value="{escape(q, quote=True)}" maxlength="200"></label>'
         f'<label>Scope<input name="scope" value="{escape(scope, quote=True)}" maxlength="200"></label>'
         f'<label class="check"><input type="checkbox" name="history" value="1"{" checked" if history else ""}>'
-        'Include stale and superseded</label><button>Search</button></form>'
+        'Include historical memories</label><button>Search</button></form>'
         f'<section class="panel"><h2>Results</h2>{memories_list(records, "No memories match this view.")}</section>'
     ))
 
@@ -176,7 +176,7 @@ def memory_detail(request: Request) -> HTMLResponse:
         raise HTTPException(404, "Memory not found") from exc
     facts = (
         ("Scope", record.scope), ("Kind", record.kind), ("Confidence", f"{record.confidence:.0%}"),
-        ("Source", record.source or "None recorded"), ("Updated", record.updated_at),
+        ("Source", record.source or "None recorded"), ("State", record.state.title()), ("Updated", record.updated_at),
     )
     details = "".join(f"<div><dt>{label}</dt><dd>{escape(value)}</dd></div>" for label, value in facts)
     return layout("Memory detail", "memories", (

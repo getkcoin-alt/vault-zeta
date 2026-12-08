@@ -7,6 +7,8 @@ import sqlite3
 import threading
 import uuid
 from collections.abc import Iterable
+from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +32,8 @@ class RevisionConflict(RuntimeError):
 class VaultZetaStore:
     MEMORY_KINDS = {
         "episodic",
+        "working",
+        "relational",
         "semantic",
         "procedural",
         "failure",
@@ -49,11 +53,13 @@ class VaultZetaStore:
     def __init__(self, path: str | Path = "vault_zeta.db", *, read_only: bool = False) -> None:
         self.path = Path(path).expanduser().resolve()
         self._lock = threading.RLock()
+        self._savepoint = 0
         with self._lock:
             if read_only:
                 self.db = sqlite3.connect(f"{self.path.as_uri()}?mode=ro", uri=True, check_same_thread=False)
                 self.db.row_factory = sqlite3.Row
                 self.db.execute("PRAGMA query_only = ON")
+                self._has_memory_extensions = False
                 return
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self.db = sqlite3.connect(self.path, check_same_thread=False)
@@ -61,6 +67,8 @@ class VaultZetaStore:
             self.db.execute("PRAGMA foreign_keys = ON")
             self.db.execute("PRAGMA journal_mode = WAL")
             self._init_schema()
+            self._upgrade_memory_schema()
+            self._has_memory_extensions = True
 
     def _init_schema(self) -> None:
         with self._lock:
@@ -137,16 +145,17 @@ class VaultZetaStore:
                 """
             )
 
-            # Migrations for existing tables
-            mem_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(memories)").fetchall()}
-            if "supersedes_id" not in mem_cols:
-                self.db.execute("ALTER TABLE memories ADD COLUMN supersedes_id TEXT REFERENCES memories(id)")
-            if "superseded_by" not in mem_cols:
-                self.db.execute("ALTER TABLE memories ADD COLUMN superseded_by TEXT REFERENCES memories(id)")
+            with self.write_transaction():
+                # Migrations for existing tables
+                mem_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(memories)").fetchall()}
+                if "supersedes_id" not in mem_cols:
+                    self.db.execute("ALTER TABLE memories ADD COLUMN supersedes_id TEXT REFERENCES memories(id)")
+                if "superseded_by" not in mem_cols:
+                    self.db.execute("ALTER TABLE memories ADD COLUMN superseded_by TEXT REFERENCES memories(id)")
 
-            ev_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(mission_events)").fetchall()}
-            if "idempotency_key" not in ev_cols:
-                self.db.execute("ALTER TABLE mission_events ADD COLUMN idempotency_key TEXT")
+                ev_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(mission_events)").fetchall()}
+                if "idempotency_key" not in ev_cols:
+                    self.db.execute("ALTER TABLE mission_events ADD COLUMN idempotency_key TEXT")
 
             self.db.executescript(
                 """
@@ -176,6 +185,94 @@ class VaultZetaStore:
             )
             self.db.commit()
 
+    @contextmanager
+    def read_transaction(self):
+        """Keep related reads on the same SQLite snapshot."""
+        with self._lock:
+            if self.db.in_transaction:
+                yield
+            else:
+                with self.db:
+                    self.db.execute("BEGIN")
+                    yield
+
+    @contextmanager
+    def write_transaction(self):
+        """Reserve the writer before reading and isolate nested failures with savepoints."""
+        with self._lock:
+            if not self.db.in_transaction:
+                with self.db:
+                    self.db.execute("BEGIN IMMEDIATE")
+                    yield
+                return
+            self._savepoint += 1
+            name = f"vault_write_{self._savepoint}"
+            self.db.execute(f"SAVEPOINT {name}")
+            try:
+                yield
+            except BaseException:
+                self.db.execute(f"ROLLBACK TO {name}")
+                raise
+            finally:
+                self.db.execute(f"RELEASE {name}")
+
+    def _upgrade_memory_schema(self) -> None:
+        columns = {
+            "lifecycle": "TEXT NOT NULL DEFAULT 'active' CHECK(lifecycle IN ('active','archived','deleted'))",
+            "importance": "REAL NOT NULL DEFAULT 0.5 CHECK(importance BETWEEN 0 AND 1)",
+            "tags_json": "TEXT NOT NULL DEFAULT '[]'",
+            "expires_at": "TEXT",
+            "fact_key": "TEXT",
+            "verified": "INTEGER NOT NULL DEFAULT 0 CHECK(verified IN (0,1))",
+        }
+        with self.write_transaction():
+            existing = {row["name"] for row in self.db.execute("PRAGMA table_info(memories)")}
+            for name, declaration in columns.items():
+                if name not in existing:
+                    self.db.execute(f"ALTER TABLE memories ADD COLUMN {name} {declaration}")
+            self.db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memories_fact ON memories(scope, fact_key) WHERE fact_key IS NOT NULL"
+            )
+            self.db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memories_scope_kind ON memories(scope, kind, lifecycle)"
+            )
+            self.db.execute("""
+                CREATE TABLE IF NOT EXISTS vault_operations (
+                    principal TEXT NOT NULL, operation TEXT NOT NULL, request_key TEXT NOT NULL,
+                    request_hash TEXT NOT NULL, result_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (principal, operation, request_key)
+                )
+            """)
+
+    @property
+    def memory_extensions(self) -> bool:
+        if not self._has_memory_extensions:
+            with self._lock:
+                self._has_memory_extensions = any(
+                    row["name"] == "lifecycle" for row in self.db.execute("PRAGMA table_info(memories)")
+                )
+        return self._has_memory_extensions
+
+    def memory_visibility(self, include_history: bool = False) -> str:
+        if not self.memory_extensions:
+            return "1 = 1"
+        if include_history:
+            return "m.lifecycle != 'deleted'"
+        return "m.lifecycle = 'active' AND (m.expires_at IS NULL OR julianday(m.expires_at) > julianday('now'))"
+
+    @property
+    def memory_projection(self) -> str:
+        if not self.memory_extensions:
+            return "m.*"
+        return """m.*, EXISTS (
+            SELECT 1 FROM memories other
+            WHERE other.scope = m.scope AND other.fact_key = m.fact_key
+            AND other.content != m.content AND other.lifecycle = 'active' AND other.stale = 0
+            AND other.superseded_by IS NULL
+            AND (other.expires_at IS NULL OR julianday(other.expires_at) > julianday('now'))
+        ) AS has_conflict"""
+
     def add_memory(
         self,
         *,
@@ -193,6 +290,12 @@ class VaultZetaStore:
         supersedes_id: str | None = None,
         superseded_by: str | None = None,
         reject_secrets: bool = True,
+        lifecycle: str = "active",
+        importance: float = 0.5,
+        tags: Iterable[str] = (),
+        expires_at: str | None = None,
+        fact_key: str | None = None,
+        verified: bool = False,
     ) -> MemoryRecord:
         if kind not in self.MEMORY_KINDS:
             raise ValueError(f"Unsupported memory kind: {kind}")
@@ -205,7 +308,23 @@ class VaultZetaStore:
         if not 0 <= confidence <= 1:
             raise ValueError("confidence must be between 0 and 1")
 
+        if not 0 <= importance <= 1:
+            raise ValueError("importance must be between 0 and 1")
+        if isinstance(tags, str):
+            raise ValueError("tags must be a collection of strings")
+        tag_values = tuple(tags)
+        if any(not isinstance(tag, str) for tag in tag_values):
+            raise ValueError("tags must be a collection of strings")
+        tags = tuple(sorted({tag.strip() for tag in tag_values if tag.strip()}))
+        if expires_at is not None:
+            expires = datetime.fromisoformat(expires_at)
+            if expires.tzinfo is None:
+                raise ValueError("expires_at must include a time zone")
+            expires_at = expires.astimezone(timezone.utc).isoformat()
+        if kind == "working" and expires_at is None:
+            raise ValueError("working memory requires expires_at")
         if reject_secrets:
+            assert_clean_structure([scope, source_fingerprint, fact_key, list(tags)], "memory provenance")
             assert_clean(content, "memory content")
             if source:
                 assert_clean(source, "memory source")
@@ -216,14 +335,15 @@ class VaultZetaStore:
         metadata_json = json.dumps(metadata or {}, sort_keys=True, separators=(",", ":"))
         stale_int = 1 if stale else 0
 
-        with self._lock, self.db:
+        with self.write_transaction():
             self.db.execute(
                 """
                 INSERT INTO memories (
                     id, kind, content, scope, source, source_fingerprint,
                     confidence, metadata_json, stale, created_at, updated_at,
-                    supersedes_id, superseded_by
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, coalesce(?, CURRENT_TIMESTAMP), coalesce(?, CURRENT_TIMESTAMP), ?, ?)
+                    supersedes_id, superseded_by, lifecycle, importance, tags_json, expires_at, fact_key, verified
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, coalesce(?, CURRENT_TIMESTAMP), coalesce(?, CURRENT_TIMESTAMP),
+                          ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     memory_id,
@@ -239,6 +359,7 @@ class VaultZetaStore:
                     updated_at,
                     supersedes_id,
                     superseded_by,
+                    lifecycle, importance, json.dumps(tags), expires_at, fact_key, int(verified),
                 ),
             )
             self.db.execute(
@@ -263,8 +384,10 @@ class VaultZetaStore:
         reject_secrets: bool = True,
     ) -> MemoryRecord:
         """Mark an existing memory as superseded and create a new replacement memory with explicit lineage."""
-        with self._lock, self.db:
+        with self.write_transaction():
             old = self.get_memory(old_memory_id)
+            if old.lifecycle != "active":
+                raise ValueError("Only active memories can be superseded")
             if old.superseded_by:
                 raise ValueError(
                     f"Memory {old_memory_id} has already been superseded by {old.superseded_by}"
@@ -286,6 +409,10 @@ class VaultZetaStore:
                 memory_id=new_id,
                 supersedes_id=old_memory_id,
                 reject_secrets=reject_secrets,
+                importance=old.importance,
+                tags=old.tags,
+                expires_at=old.expires_at,
+                fact_key=old.fact_key,
             )
 
             self.db.execute(
@@ -312,30 +439,32 @@ class VaultZetaStore:
             return new_memory
 
     def get_lineage(self, memory_id: str) -> list[MemoryRecord]:
-        """Return the chronological lineage chain of a memory (all ancestors and descendants)."""
-        with self._lock:
-            ancestors: list[MemoryRecord] = []
-            curr_id = memory_id
-            visited = set()
-            while curr_id and curr_id not in visited:
-                visited.add(curr_id)
-                rec = self.get_memory(curr_id)
-                if curr_id != memory_id:
-                    ancestors.append(rec)
-                curr_id = rec.supersedes_id
-
-            ancestors.reverse()
-            target = self.get_memory(memory_id)
-
-            descendants: list[MemoryRecord] = []
-            curr_id = target.superseded_by
-            while curr_id and curr_id not in visited:
-                visited.add(curr_id)
-                rec = self.get_memory(curr_id)
-                descendants.append(rec)
-                curr_id = rec.superseded_by
-
-            return [*ancestors, target, *descendants]
+        """Return the full version graph, with predecessors before their replacements."""
+        with self.read_transaction():
+            terminal = self.get_memory(memory_id)
+            seen = {terminal.id}
+            while terminal.superseded_by and terminal.superseded_by not in seen:
+                terminal = self.get_memory(terminal.superseded_by)
+                seen.add(terminal.id)
+            ordered: list[MemoryRecord] = []
+            visited: set[str] = set()
+            pending = [(terminal, False)]
+            while pending:
+                record, emit = pending.pop()
+                if emit:
+                    ordered.append(record)
+                    continue
+                if record.id in visited:
+                    continue
+                visited.add(record.id)
+                pending.append((record, True))
+                predecessor_ids = self.db.execute(
+                    """SELECT id FROM memories WHERE superseded_by = ? OR id = ?
+                       ORDER BY created_at DESC, id DESC""",
+                    (record.id, record.supersedes_id),
+                )
+                pending.extend((self.get_memory(row["id"]), False) for row in predecessor_ids)
+            return ordered
 
     def index_entity(
         self,
@@ -353,7 +482,7 @@ class VaultZetaStore:
         assert_clean_structure(metadata, f"entity metadata ({name})")
         metadata_json = json.dumps(metadata, sort_keys=True, separators=(",", ":"))
 
-        with self._lock, self.db:
+        with self.write_transaction():
             row = self.db.execute(
                 "SELECT * FROM entities WHERE name = ? AND type = ?",
                 (name, type),
@@ -389,7 +518,7 @@ class VaultZetaStore:
         metadata: dict[str, Any] | None = None,
     ) -> MemoryEntityLink:
         """Link a memory to an entity with a specific semantic relationship."""
-        with self._lock, self.db:
+        with self.write_transaction():
             _ = self.get_memory(memory_id)
             entity = self.index_entity(entity_name, entity_type, metadata)
             rel = relationship.strip().lower()
@@ -444,7 +573,7 @@ class VaultZetaStore:
     ) -> list[MemoryRecord]:
         """Return all memories referencing a given entity name."""
         with self._lock:
-            clauses = ["e.name = ?"]
+            clauses = ["e.name = ?", self.memory_visibility(include_stale)]
             params: list[Any] = [entity_name.strip()]
             if entity_type:
                 clauses.append("e.type = ?")
@@ -460,7 +589,7 @@ class VaultZetaStore:
             where = " AND ".join(clauses)
             rows = self.db.execute(
                 f"""
-                SELECT m.*
+                SELECT DISTINCT {self.memory_projection}
                 FROM memories m
                 JOIN memory_entities me ON me.memory_id = m.id
                 JOIN entities e ON e.id = me.entity_id
@@ -474,7 +603,7 @@ class VaultZetaStore:
     def get_memory(self, memory_id: str) -> MemoryRecord:
         with self._lock:
             row = self.db.execute(
-                "SELECT * FROM memories WHERE id = ?",
+                f"SELECT {self.memory_projection} FROM memories m WHERE m.id = ?",
                 (memory_id,),
             ).fetchone()
         if row is None:
@@ -491,64 +620,10 @@ class VaultZetaStore:
         include_superseded: bool = False,
         limit: int = 10,
     ) -> list[MemoryRecord]:
-        if limit < 1 or limit > 100:
-            raise ValueError("limit must be between 1 and 100")
-
-        kind_list = tuple(kinds or ())
-        unknown = set(kind_list) - self.MEMORY_KINDS
-        if unknown:
-            raise ValueError(f"Unsupported memory kinds: {sorted(unknown)}")
-
-        tokens = re.findall(r"[A-Za-z0-9_]+", query)
-        clauses: list[str] = []
-        params: list[Any] = []
-
-        if not include_stale:
-            clauses.append("m.stale = 0")
-        if not include_superseded:
-            clauses.append("m.superseded_by IS NULL")
-        if scope is not None:
-            clauses.append("m.scope = ?")
-            params.append(scope)
-        if kind_list:
-            clauses.append("m.kind IN (" + ",".join("?" for _ in kind_list) + ")")
-            params.extend(kind_list)
-
-        where = (" AND " + " AND ".join(clauses)) if clauses else ""
-
-        with self._lock:
-            if tokens:
-                if len(tokens) == 1:
-                    fts_query = f'"{tokens[0]}"'
-                else:
-                    phrase = " ".join(f'"{token}"' for token in tokens)
-                    or_terms = " OR ".join(f'"{token}"' for token in tokens)
-                    fts_query = f"({phrase}) OR ({or_terms})"
-
-                rows = self.db.execute(
-                    f"""
-                    SELECT m.*
-                    FROM memories_fts f
-                    JOIN memories m ON m.id = f.memory_id
-                    WHERE memories_fts MATCH ? {where}
-                    ORDER BY bm25(memories_fts), m.confidence DESC, m.updated_at DESC
-                    LIMIT ?
-                    """,
-                    [fts_query, *params, limit],
-                ).fetchall()
-            else:
-                rows = self.db.execute(
-                    f"""
-                    SELECT m.*
-                    FROM memories m
-                    WHERE 1 = 1 {where}
-                    ORDER BY m.confidence DESC, m.updated_at DESC
-                    LIMIT ?
-                    """,
-                    [*params, limit],
-                ).fetchall()
-
-        return [self._memory(row) for row in rows]
+        return [result.memory for result in self.search_explain(
+            query, scope=scope, kinds=kinds, include_stale=include_stale,
+            include_superseded=include_superseded, limit=limit,
+        )]
 
     def search_explain(
         self,
@@ -559,6 +634,7 @@ class VaultZetaStore:
         include_stale: bool = False,
         include_superseded: bool = False,
         limit: int = 10,
+        entity: str | None = None,
     ) -> list[SearchScoreBreakdown]:
         """Explainable retrieval ranking breakdown with BM25, confidence, and recency weights."""
         if limit < 1 or limit > 100:
@@ -569,8 +645,10 @@ class VaultZetaStore:
         if unknown:
             raise ValueError(f"Unsupported memory kinds: {sorted(unknown)}")
 
-        tokens = re.findall(r"[A-Za-z0-9_]+", query)
-        clauses: list[str] = []
+        if len(query) > 4000:
+            raise ValueError("query must be at most 4000 characters")
+        tokens = list(dict.fromkeys(re.findall(r"[^\W_]+", query)))[:32]
+        clauses = [self.memory_visibility(include_stale)]
         params: list[Any] = []
 
         if not include_stale:
@@ -586,40 +664,53 @@ class VaultZetaStore:
 
         where = (" AND " + " AND ".join(clauses)) if clauses else ""
 
+        entity_match = "0"
+        entity_order = ""
+        entity_parameters = []
+        if entity:
+            entity_match = """EXISTS (
+                SELECT 1 FROM memory_entities me JOIN entities e ON e.id = me.entity_id
+                WHERE me.memory_id = m.id AND e.name = ?
+            )"""
+            entity_parameters = [entity]
+            entity_order = "entity_match DESC, "
+        candidate_limit = min(500, max(50, limit * 5))
         with self._lock:
             if tokens:
-                if len(tokens) == 1:
-                    fts_query = f'"{tokens[0]}"'
-                else:
-                    phrase = " ".join(f'"{token}"' for token in tokens)
-                    or_terms = " OR ".join(f'"{token}"' for token in tokens)
-                    fts_query = f"({phrase}) OR ({or_terms})"
+                fts_query = " OR ".join(f'"{token}"' for token in tokens)
+                bm25 = "bm25(memories_fts)"
+                if scope and "\x00" not in scope and re.search(r"[A-Za-z0-9]", scope):
+                    scope_phrase = scope.replace('"', '""')
+                    fts_query = f'({fts_query}) AND scope:"{scope_phrase}"'
+                    # The indexed scope narrows FTS work. SQL still enforces exact scope.
+                    bm25 = "bm25(memories_fts, 0, 1, 0)"
 
                 rows = self.db.execute(
                     f"""
-                    SELECT m.*, bm25(memories_fts) AS bm25_score,
+                    SELECT {self.memory_projection}, {entity_match} AS entity_match, {bm25} AS bm25_score,
                            julianday('now') - julianday(m.updated_at) AS days_ago
                     FROM memories_fts f
                     JOIN memories m ON m.id = f.memory_id
                     WHERE memories_fts MATCH ? {where}
-                    ORDER BY bm25(memories_fts), m.confidence DESC, m.updated_at DESC
+                    ORDER BY {entity_order}bm25_score, m.confidence DESC, m.updated_at DESC, m.id
                     LIMIT ?
                     """,
-                    [fts_query, *params, limit],
+                    [*entity_parameters, fts_query, *params, candidate_limit],
                 ).fetchall()
             else:
                 rows = self.db.execute(
                     f"""
-                    SELECT m.*, 0.0 AS bm25_score,
+                    SELECT {self.memory_projection}, {entity_match} AS entity_match, 0.0 AS bm25_score,
                            julianday('now') - julianday(m.updated_at) AS days_ago
                     FROM memories m
                     WHERE 1 = 1 {where}
-                    ORDER BY m.confidence DESC, m.updated_at DESC
+                    ORDER BY {entity_order}m.confidence DESC, m.updated_at DESC, m.id
                     LIMIT ?
                     """,
-                    [*params, limit],
+                    [*entity_parameters, *params, candidate_limit],
                 ).fetchall()
 
+        peak_match = max((-float(r["bm25_score"] or 0) for r in rows), default=0.0)
         results: list[SearchScoreBreakdown] = []
         for r in rows:
             rec = self._memory(r)
@@ -627,23 +718,25 @@ class VaultZetaStore:
             days_ago = max(0.0, float(r["days_ago"]) if r["days_ago"] is not None else 0.0)
 
             match_intensity = max(0.0, -bm25_raw)
-            bm25_norm = match_intensity / (1.0 + match_intensity) if match_intensity > 0 else 0.0
+            bm25_norm = match_intensity / peak_match if peak_match > 0 else 0.0
             confidence = rec.confidence
             recency = 1.0 / (1.0 + (days_ago / 30.0))
 
+            entity_score = float(r["entity_match"])
             if tokens:
-                final_score = (0.60 * bm25_norm) + (0.25 * confidence) + (0.15 * recency)
-                explanation = (
-                    f"BM25 match quality {bm25_norm:.3f} (raw={bm25_raw:.2f}) [weight=0.60], "
-                    f"confidence {confidence:.2f} [weight=0.25], recency {recency:.2f} ({days_ago:.1f}d ago) [weight=0.15] "
-                    f"-> score {final_score:.3f}"
-                )
+                weights = (0.45, 0.25, 0.12, 0.13, 0.05)
             else:
-                final_score = (0.65 * confidence) + (0.35 * recency)
-                explanation = (
-                    f"No lexical tokens. Confidence {confidence:.2f} [weight=0.65], "
-                    f"recency {recency:.2f} ({days_ago:.1f}d ago) [weight=0.35] -> score {final_score:.3f}"
+                weights = (0.0, 0.49, 0.26, 0.20, 0.05)
+            signals = (bm25_norm, confidence, recency, rec.importance, entity_score)
+            final_score = sum(weight * signal for weight, signal in zip(weights, signals))
+            explanation = ", ".join(
+                f"{name} {signal:.3f} [weight={weight:.2f}]"
+                for name, signal, weight in zip(
+                    ("BM25 match quality", "confidence", "recency", "importance", "entity"), signals, weights
                 )
+            ) + f" -> score {final_score:.3f}"
+            if not tokens:
+                explanation = "No lexical tokens. " + explanation
 
             results.append(
                 SearchScoreBreakdown(
@@ -654,15 +747,17 @@ class VaultZetaStore:
                     recency_weight=recency,
                     final_score=final_score,
                     explanation=explanation,
+                    importance_weight=rec.importance,
+                    entity_weight=entity_score,
                 )
             )
 
         results.sort(key=lambda s: s.final_score, reverse=True)
-        return results
+        return results[:limit]
 
     def mark_source_stale(self, source: str, *, current_fingerprint: str) -> int:
         """Mark memories stale when their source no longer matches the supplied fingerprint."""
-        with self._lock, self.db:
+        with self.write_transaction():
             cursor = self.db.execute(
                 """
                 UPDATE memories
@@ -695,7 +790,7 @@ class VaultZetaStore:
             assert_clean_structure(payload, f"event payload ({mission_id})")
 
         payload_json = json.dumps(payload or {}, sort_keys=True, separators=(",", ":"))
-        with self._lock, self.db:
+        with self.write_transaction():
             if idempotency_key:
                 row = self.db.execute(
                     "SELECT seq FROM mission_events WHERE mission_id = ? AND idempotency_key = ?",
@@ -789,7 +884,7 @@ class VaultZetaStore:
 
         payload_json = json.dumps(payload or {}, sort_keys=True, separators=(",", ":"))
 
-        with self._lock, self.db:
+        with self.write_transaction():
             existing = self.db.execute(
                 "SELECT task_id FROM mission_tasks WHERE mission_id = ? AND task_id = ?",
                 (mission_id, task_id),
@@ -887,7 +982,7 @@ class VaultZetaStore:
             result_payload["error"] = error
         result_json = json.dumps(result_payload, sort_keys=True, separators=(",", ":"))
 
-        with self._lock, self.db:
+        with self.write_transaction():
             # Verify task exists
             _ = self.get_task(mission_id, task_id)
 
@@ -974,7 +1069,8 @@ class VaultZetaStore:
 
     def recover_mission(self, mission_id: str, *, reset_running: bool = True) -> ResumptionPlan:
         """Inspect mission state after process restart or crash, recovering interrupted tasks and building a resumption plan."""
-        with self._lock, self.db:
+        transaction = self.write_transaction if reset_running else self.read_transaction
+        with transaction():
             snap = self.load_mission(mission_id)
             mission_status = snap.status if snap else "uninitialized"
             revision = snap.revision if snap else 0
@@ -998,7 +1094,7 @@ class VaultZetaStore:
                         "UPDATE mission_tasks SET status = 'pending', updated_at = CURRENT_TIMESTAMP WHERE mission_id = ? AND task_id = ?",
                         (mission_id, tid),
                     )
-                self.append_event(
+                last_seq = self.append_event(
                     mission_id=mission_id,
                     event_type="crash_recovery",
                     payload={"recovered_tasks": recovered_ids, "action": "reset_to_pending"},
@@ -1032,7 +1128,7 @@ class VaultZetaStore:
         to_seq: int | None = None,
     ) -> dict[str, Any]:
         """Replay mission events sequentially through a deterministic state machine to verify historical state consistency."""
-        with self._lock:
+        with self.read_transaction():
             if to_seq is not None:
                 rows = self.db.execute(
                     "SELECT * FROM mission_events WHERE mission_id = ? AND seq >= ? AND seq <= ? ORDER BY seq ASC",
@@ -1057,7 +1153,20 @@ class VaultZetaStore:
             ]
 
             reconstructed_task_status: dict[str, str] = {}
+            checkpoint = None
+            checkpoints_ordered = True
             for ev in events:
+                if ev.event_type in ("mission_create", "mission_update", "mission_checkpoint"):
+                    if (
+                        not isinstance(ev.payload.get("revision"), int)
+                        or not isinstance(ev.payload.get("status"), str)
+                        or not isinstance(ev.payload.get("snapshot"), dict)
+                    ):
+                        checkpoints_ordered = False
+                        continue
+                    if checkpoint is not None and ev.payload["revision"] != checkpoint["revision"] + 1:
+                        checkpoints_ordered = False
+                    checkpoint = ev.payload
                 if ev.event_type == "task_created":
                     reconstructed_task_status[ev.payload["task_id"]] = ev.payload.get("status", "pending")
                 elif ev.event_type.startswith("task_") and ev.event_type != "task_unblocked":
@@ -1073,18 +1182,32 @@ class VaultZetaStore:
             current_tasks = self.list_tasks(mission_id)
             current_status = {t.task_id: t.status for t in current_tasks}
 
-            is_consistent = (reconstructed_task_status == current_status)
+            current_checkpoint = self.load_mission(mission_id) if checkpoint is not None else None
+            checkpoint_matches = None
+            if checkpoint is not None:
+                checkpoint_matches = bool(
+                    current_checkpoint
+                    and checkpoint == {"revision": current_checkpoint.revision,
+                                       "status": current_checkpoint.status, "snapshot": current_checkpoint.snapshot}
+                )
+            is_consistent = (
+                reconstructed_task_status == current_status and checkpoints_ordered and checkpoint_matches is not False
+            )
             return {
                 "mission_id": mission_id,
                 "events_replayed": len(events),
                 "reconstructed_task_statuses": reconstructed_task_status,
                 "current_task_statuses": current_status,
                 "is_consistent": is_consistent,
+                "checkpoint_events_ordered": checkpoints_ordered,
+                "checkpoint_matches_current": checkpoint_matches,
+                "replayed_checkpoint": checkpoint,
+                "content_is_untrusted": True,
             }
 
     def compact_mission(self, mission_id: str, *, keep_last_revisions: int = 5) -> dict[str, int]:
         """Compact mission state: preserves all immutable event journals while certifying snapshot revision state."""
-        with self._lock, self.db:
+        with self.write_transaction():
             snap = self.load_mission(mission_id)
             ev_count = self.db.execute(
                 "SELECT count(*) FROM mission_events WHERE mission_id = ?",
@@ -1134,11 +1257,7 @@ class VaultZetaStore:
             assert_clean_structure(snapshot, f"mission snapshot ({mission_id})")
 
         snapshot_json = json.dumps(snapshot, sort_keys=True, separators=(",", ":"))
-        with self._lock, self.db:
-            # Reserve SQLite's write lock before reading the revision. The Python
-            # lock only coordinates callers sharing this store instance.
-            if not self.db.in_transaction:
-                self.db.execute("BEGIN IMMEDIATE")
+        with self.write_transaction():
             existing = self.db.execute(
                 "SELECT revision FROM mission_snapshots WHERE mission_id = ?",
                 (mission_id,),
@@ -1228,7 +1347,7 @@ class VaultZetaStore:
         included = 0
         for h in hits:
             escaped_content = html.escape(h.content, quote=False)
-            line = f"- [{h.kind} | {h.scope} | conf={h.confidence:.2f}] {escaped_content}\n"
+            line = f"- [{h.kind} | {h.scope} | conf={h.confidence:.2f} | {h.state}] {escaped_content}\n"
             if used + len(line) > max_chars:
                 break
             parts.append(line)
@@ -1279,6 +1398,13 @@ class VaultZetaStore:
             updated_at=row["updated_at"],
             supersedes_id=row["supersedes_id"] if "supersedes_id" in keys else None,
             superseded_by=row["superseded_by"] if "superseded_by" in keys else None,
+            lifecycle=row["lifecycle"] if "lifecycle" in keys else "active",
+            importance=row["importance"] if "importance" in keys else 0.5,
+            tags=tuple(json.loads(row["tags_json"])) if "tags_json" in keys else (),
+            expires_at=row["expires_at"] if "expires_at" in keys else None,
+            fact_key=row["fact_key"] if "fact_key" in keys else None,
+            verified=bool(row["verified"]) if "verified" in keys else False,
+            has_conflict=bool(row["has_conflict"]) if "has_conflict" in keys else False,
         )
 
     def _task(self, row: sqlite3.Row, deps: list[str] | None = None) -> TaskRecord:

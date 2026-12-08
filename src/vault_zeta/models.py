@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 
@@ -19,6 +20,27 @@ class MemoryRecord:
     updated_at: str
     supersedes_id: str | None = None
     superseded_by: str | None = None
+    lifecycle: str = "active"
+    importance: float = 0.5
+    tags: tuple[str, ...] = ()
+    expires_at: str | None = None
+    fact_key: str | None = None
+    verified: bool = False
+    has_conflict: bool = False
+
+    @property
+    def state(self) -> str:
+        if self.lifecycle != "active":
+            return self.lifecycle
+        if self.superseded_by:
+            return "superseded"
+        if self.expires_at and datetime.fromisoformat(self.expires_at) <= datetime.now(timezone.utc):
+            return "expired"
+        if self.stale:
+            return "historical"
+        if self.has_conflict:
+            return "conflicting"
+        return "current" if self.verified else "unverified"
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +70,8 @@ class SearchScoreBreakdown:
     recency_weight: float
     final_score: float
     explanation: str
+    importance_weight: float = 0.5
+    entity_weight: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)

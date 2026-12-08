@@ -10,7 +10,19 @@ if (!issuer || new URL(issuer).origin !== issuer || !issuer.startsWith('https://
   throw new Error('VAULT_ZETA_OAUTH_ISSUER must be an HTTPS origin');
 }
 const resource = issuer + '/mcp/oauth';
-const scope = 'vault:read';
+const readScope = 'vault:read';
+const writeScope = 'vault:write';
+const writeMemoryScope = process.env.VAULT_ZETA_OAUTH_WRITE_MEMORY_SCOPE;
+if (writeMemoryScope !== undefined && (
+  writeMemoryScope !== writeMemoryScope.trim() || !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$/.test(writeMemoryScope)
+)) {
+  throw new Error('Invalid OAuth write memory scope');
+}
+const writeResource = writeMemoryScope
+  ? issuer + '/mcp/oauth-write/' + createHash('sha256').update(writeMemoryScope).digest('hex')
+  : null;
+const resources = new Map([[resource, [readScope]]]);
+if (writeResource) resources.set(writeResource, [readScope, writeScope]);
 const account = 'vault-owner';
 const credential = (name) => readFileSync(join(process.env.CREDENTIALS_DIRECTORY, name), 'utf8').trim();
 const digest = (value) => createHash('sha256').update(value).digest();
@@ -114,8 +126,9 @@ const provider = new Provider(issuer, {
       defaultResource: () => resource,
       useGrantedResource: () => true,
       getResourceServerInfo(_ctx, requestedResource) {
-        if (requestedResource !== resource) throw new errors.InvalidTarget('Unknown resource');
-        return { scope, audience: resource, accessTokenTTL: 600, accessTokenFormat: 'jwt',
+        const scopes = resources.get(requestedResource);
+        if (!scopes) throw new errors.InvalidTarget('Unknown resource');
+        return { scope: scopes.join(' '), audience: requestedResource, accessTokenTTL: 600, accessTokenFormat: 'jwt',
           jwt: { sign: { alg: 'RS256' } } };
       },
     },
@@ -144,12 +157,16 @@ const provider = new Provider(issuer, {
 });
 provider.proxy = true;
 
-// OAuth clients may omit scope when discovering a server. The owner still approves the read grant.
+// Use the dedicated resource to determine the maximum scope. A read request cannot
+// request or receive the writer's scope. A writer request gets its own consent.
 provider.use(async (ctx, next) => {
   if (ctx.path === '/oauth/authorize' && ctx.method === 'GET') {
+    const target = ctx.query.resource || resource;
     const requested = ctx.query.scope;
-    if (requested === undefined || (typeof requested === 'string' && !requested.split(' ').includes(scope))) {
-      ctx.query = { ...ctx.query, scope: [requested, scope].filter(Boolean).join(' ') };
+    if (typeof target === 'string' && resources.has(target)
+        && (requested === undefined || typeof requested === 'string')) {
+      const requestedScopes = (requested || '').split(' ').filter(value => value && value !== writeScope);
+      ctx.query = { ...ctx.query, scope: [...new Set([...requestedScopes, ...resources.get(target)])].join(' ') };
     }
   }
   await next();
@@ -188,6 +205,12 @@ async function ownerInteraction(req, res) {
     return page(res, 'Sign-in expired', 'Return to your AI app and start again.', 400);
   }
   const { prompt, params, session, grantId } = interaction;
+  const selected = params.resource ?? resource;
+  const selectedResource = Array.isArray(selected) && selected.length === 1 ? selected[0] : selected;
+  if (!resources.has(selectedResource)) {
+    return page(res, 'Invalid resource', 'Connect to exactly one Vault Zeta endpoint.', 400);
+  }
+  const writer = selectedResource === writeResource;
   const callback = clientRedirects.get(params.client_id);
   const clientName = params.client_id.startsWith('https://claude.ai/') ? 'Claude' : 'ChatGPT';
   if (req.method === 'GET') {
@@ -197,9 +220,13 @@ async function ownerInteraction(req, res) {
 required autofocus></label> <button>Sign in</button></form>`, 200, callback);
     }
     if (prompt.name === 'consent' && session?.accountId === account) {
-      return page(res, `Connect ${clientName}`, '<p>Allow this app to read memories and mission context from the staging vault.</p>'
-        + '<form method="post"><button name="action" value="allow">Allow read access</button> '
-        + '<button name="action" value="deny">Cancel</button></form>', 200, callback);
+      const description = writer
+        ? `Allow this app to read, create, and version live memories in the ${writeMemoryScope} scope.`
+        : 'Allow this app to read memories and mission context from the staging vault.';
+      const actionLabel = writer ? 'Allow scoped read and write access' : 'Allow read access';
+      return page(res, `Connect ${clientName}`, `<p>${description}</p>
+        <form method="post"><button name="action" value="allow">${actionLabel}</button>
+        <button name="action" value="deny">Cancel</button></form>`, 200, callback);
     }
   }
   if (req.method === 'POST') {
@@ -219,8 +246,9 @@ required autofocus></label> <button>Sign in</button></form>`, 200, callback);
         const grant = grantId ? await provider.Grant.find(grantId)
           : new provider.Grant({ accountId: account, clientId: params.client_id });
         if (prompt.details.missingOIDCScope) grant.addOIDCScope(prompt.details.missingOIDCScope.join(' '));
-        const missing = prompt.details.missingResourceScopes?.[resource];
-        if (missing?.includes(scope)) grant.addResourceScope(resource, scope);
+        const missing = prompt.details.missingResourceScopes?.[selectedResource] || [];
+        const approved = resources.get(selectedResource).filter(scope => missing.includes(scope));
+        if (approved.length) grant.addResourceScope(selectedResource, approved.join(' '));
         return provider.interactionFinished(req, res, { consent: { grantId: await grant.save() } },
           { mergeWithLastSubmission: true });
       }
