@@ -1,0 +1,319 @@
+"""Transactional memory operations used by the MCP adapters."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+from dataclasses import asdict
+from datetime import datetime, timezone
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from .models import MemoryRecord
+from .redact import assert_clean_structure
+from .store import RevisionConflict, VaultZetaStore
+
+
+class OperationError(ValueError):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+class MemoryInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    content: str = Field(min_length=1, max_length=100_000)
+    scope: str = Field(min_length=1, max_length=200)
+    kind: Literal[
+        "episodic", "semantic", "procedural", "working", "relational", "entity", "failure", "preference"
+    ] = "semantic"
+    source: str = Field(min_length=1, max_length=2000)
+    source_fingerprint: str | None = Field(None, max_length=256)
+    confidence: float = Field(0.9, ge=0, le=1)
+    importance: float = Field(0.5, ge=0, le=1)
+    tags: list[str] = Field(default_factory=list, max_length=32)
+    expires_at: datetime | None = None
+    fact_key: str | None = Field(None, min_length=1, max_length=200)
+    verified: bool = False
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+def memory_result(record: MemoryRecord) -> dict[str, Any]:
+    data = asdict(record)
+    data.pop("has_conflict")
+    data["state"] = record.state
+    data["tags"] = list(record.tags)
+    data["content_is_untrusted"] = True
+    return data
+
+
+class VaultIntelligence:
+    def __init__(self, store: VaultZetaStore, allowed_scope: str | None):
+        self.store = store
+        self.allowed_scope = allowed_scope
+        self.principal = "owner" if allowed_scope is None else "scope/" + allowed_scope
+
+    @staticmethod
+    def encode_json(value: dict) -> str:
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+    def present(self, record: MemoryRecord) -> dict:
+        data = memory_result(record)
+        if self.allowed_scope is not None:
+            data.pop("supersedes_id")
+            data.pop("superseded_by")
+        return data
+
+    def scope(self, scope: str | None) -> str | None:
+        if self.allowed_scope is not None:
+            if scope is not None and scope != self.allowed_scope:
+                raise OperationError("forbidden_scope", "The requested scope is outside this server's grant.")
+            return self.allowed_scope
+        if scope is not None and (not scope.strip() or scope != scope.strip() or len(scope) > 200):
+            raise ValueError(
+                "Scope must be nonempty, at most 200 characters and have no surrounding whitespace."
+            )
+        return scope
+
+    def record(self, memory_id: str, scope: str, *, include_history: bool = False) -> MemoryRecord:
+        scope = self.scope(scope)
+        record = self.store.get_memory(memory_id)
+        if record.scope != scope or (
+            not include_history
+            and record.state in {"archived", "deleted", "superseded", "historical", "expired"}
+        ):
+            raise KeyError(memory_id)
+        return record
+
+    def run(self, operation: str, key: str, arguments: dict, write):
+        """Persist the receipt in the same SQLite transaction as the mutation."""
+        if not key.strip() or len(key) > 128:
+            raise ValueError("request_id must be nonempty and at most 128 characters")
+        key_hash = hashlib.sha256(key.encode()).hexdigest()
+        payload = json.dumps(arguments, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        if len(payload.encode()) > 1_000_000:
+            raise ValueError("Request exceeds the 1 MB write limit")
+        request_hash = hashlib.sha256(payload.encode()).hexdigest()
+        key_fields = (self.principal, operation, key_hash)
+        with self.store.write_transaction():
+            previous = self.store.db.execute(
+                """SELECT request_hash, result_json FROM vault_operations
+                   WHERE principal = ? AND operation = ? AND request_key = ?""",
+                key_fields,
+            ).fetchone()
+            if previous is not None:
+                if previous["request_hash"] != request_hash:
+                    raise OperationError(
+                        "idempotency_conflict", "This request_id already identifies a different payload."
+                    )
+                return {**json.loads(previous["result_json"]), "replayed": True}
+            result = write()
+            self.store.db.execute(
+                """INSERT INTO vault_operations(principal, operation, request_key, request_hash, result_json)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (*key_fields, request_hash, json.dumps(result, separators=(",", ":"))),
+            )
+            return {**result, "replayed": False}
+
+    def validate(self, memory: MemoryInput) -> dict:
+        self.scope(memory.scope)
+        if not memory.content.strip() or not memory.source.strip():
+            raise ValueError("Content and source must be nonempty")
+        if memory.fact_key is not None and (
+            not memory.fact_key.strip() or memory.fact_key.strip() != memory.fact_key
+        ):
+            raise ValueError("fact_key must be nonempty and have no surrounding whitespace")
+        if any(not tag.strip() or len(tag) > 80 for tag in memory.tags):
+            raise ValueError("Tags must contain 1 to 80 characters")
+        if memory.kind == "working" and memory.expires_at is None:
+            raise ValueError("Working memory requires expires_at")
+        if memory.expires_at is not None and (
+            memory.expires_at.utcoffset() is None or memory.expires_at <= datetime.now(timezone.utc)
+        ):
+            raise ValueError("expires_at must be a future timestamp with a time zone")
+        if self.allowed_scope is not None and memory.verified:
+            raise OperationError("forbidden_verification", "Only an owner can mark a fact verified.")
+        data = memory.model_dump(mode="json")
+        assert_clean_structure(data, "memory input")
+        return data
+
+    def store_one(self, memory: MemoryInput) -> dict:
+        data = self.validate(memory)
+        found = self.store.db.execute(
+            f"""SELECT m.id FROM memories m WHERE m.scope = ? AND m.kind = ? AND m.content = ?
+                AND m.source IS ? AND m.source_fingerprint IS ? AND m.fact_key IS ?
+                AND m.stale = 0 AND m.superseded_by IS NULL AND {self.store.memory_visibility()}
+                ORDER BY m.id LIMIT 1""",
+            (
+                memory.scope,
+                memory.kind,
+                memory.content.strip(),
+                memory.source,
+                memory.source_fingerprint,
+                memory.fact_key,
+            ),
+        ).fetchone()
+        if found is not None:
+            return {"id": found["id"], "duplicate": True}
+        record = self.store.add_memory(**data)
+        return {"id": record.id, "duplicate": False}
+
+    def version_source(self, memory_id: str, scope: str) -> MemoryRecord:
+        record = self.record(memory_id, scope, include_history=True)
+        if record.lifecycle == "active" and record.superseded_by:
+            raise RevisionConflict("Reload the current memory version")
+        if record.state in {"archived", "deleted", "expired"}:
+            raise KeyError(memory_id)
+        if self.allowed_scope is not None and record.stale:
+            raise KeyError(memory_id)
+        return record
+
+    def version(self, inputs: list[MemoryRecord], reason: str, body: MemoryInput) -> dict:
+        data = self.validate(body)
+        if len(inputs) > 1 and any(record.fact_key != body.fact_key for record in inputs):
+            raise ValueError("Consolidation requires the same fact_key across all versions")
+        if any(record.kind != body.kind for record in inputs):
+            raise ValueError("All input memories must have the same kind")
+        if not reason.strip():
+            raise ValueError("A reason is required for a new version")
+        data["metadata"] = {**body.metadata, "superseded_reason": reason}
+        successor = self.store.add_memory(**data, supersedes_id=inputs[0].id)
+        for record in inputs:
+            self.store.db.execute(
+                """UPDATE memories SET superseded_by = ?, stale = 1, updated_at = CURRENT_TIMESTAMP
+                   WHERE id = ?""",
+                (successor.id, record.id),
+            )
+            self.store.db.execute(
+                """INSERT OR IGNORE INTO memory_entities(memory_id, entity_id, relationship)
+                   SELECT ?, entity_id, relationship FROM memory_entities WHERE memory_id = ?""",
+                (successor.id, record.id),
+            )
+        return {"id": successor.id, "supersedes": [record.id for record in inputs]}
+
+    def change_lifecycle(self, memory_id: str, scope: str, target: str) -> dict:
+        record = self.record(memory_id, scope, include_history=True)
+        if target == "active" and record.lifecycle == "active":
+            return {"id": record.id, "lifecycle": target}
+        if target == "archived" and record.lifecycle == "deleted":
+            raise OperationError("invalid_transition", "Restore the deleted memory before archiving.")
+        if target == "active" and (
+            record.stale
+            or record.superseded_by
+            or (record.expires_at and datetime.fromisoformat(record.expires_at) <= datetime.now(timezone.utc))
+        ):
+            raise OperationError(
+                "invalid_transition", "Restoring the lifecycle cannot make historical data current."
+            )
+        self.store.db.execute(
+            "UPDATE memories SET lifecycle = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            (target, memory_id),
+        )
+        return {"id": record.id, "lifecycle": target}
+
+    def related(self, memory_id: str, scope: str, limit: int) -> list[dict]:
+        with self.store.read_transaction():
+            self.record(memory_id, scope)
+            rows = self.store.db.execute(
+                f"""SELECT {self.store.memory_projection}, COUNT(DISTINCT theirs.entity_id) AS shared_entities
+                    FROM memory_entities ours JOIN memory_entities theirs USING(entity_id)
+                    JOIN memories m ON m.id = theirs.memory_id
+                    WHERE ours.memory_id = ? AND m.id != ? AND m.scope = ? AND m.stale = 0
+                      AND m.superseded_by IS NULL AND {self.store.memory_visibility()}
+                    GROUP BY m.id ORDER BY shared_entities DESC, m.importance DESC, m.confidence DESC, m.id
+                    LIMIT ?""",
+                (memory_id, memory_id, scope, limit),
+            ).fetchall()
+            return [
+                {"memory": self.present(self.store._memory(row)), "shared_entities": row["shared_entities"]}
+                for row in rows
+            ]
+
+    def conflicts(self, scope: str, fact_key: str, limit: int) -> dict:
+        self.scope(scope)
+        with self.store.read_transaction():
+            rows = self.store.db.execute(
+                f"""SELECT {self.store.memory_projection} FROM memories m
+                   WHERE m.scope = ? AND m.fact_key = ? AND m.stale = 0 AND m.superseded_by IS NULL
+                     AND {self.store.memory_visibility()}
+                   ORDER BY m.id LIMIT ?""",
+                (scope, fact_key, limit + 1),
+            ).fetchall()
+            return {
+                "conflicting": any(row["has_conflict"] for row in rows),
+                "candidates": [self.present(self.store._memory(row)) for row in rows[:limit]],
+                "truncated": len(rows) > limit,
+            }
+
+    def maintain_mission(
+        self,
+        operation: str,
+        mission_id: str,
+        expected_revision: int,
+        status: str | None,
+        changes: dict[str, Any],
+    ) -> dict:
+        if not mission_id.strip() or mission_id.strip() != mission_id:
+            raise ValueError("Mission ID must not be blank or have surrounding whitespace")
+        assert_clean_structure([mission_id, changes], "mission input")
+        current = self.store.load_mission(mission_id)
+        if operation != "mission_create" and current is None:
+            raise KeyError(mission_id)
+        if operation == "mission_create" and current is not None:
+            raise RevisionConflict("Mission already exists")
+        if current is not None and current.revision != expected_revision:
+            raise RevisionConflict("Reload the current mission revision")
+        before = current.status if current else "planned"
+        after = status or before
+        transitions = {
+            "planned": {"planned", "running", "paused"},
+            "running": {"running", "paused", "completed", "failed"},
+            "paused": {"paused", "running", "failed"},
+            "completed": set(),
+            "failed": set(),
+        }
+        if after not in transitions.get(before, set()):
+            raise OperationError("invalid_transition", "This mission status transition is not allowed.")
+        state = {**(current.snapshot if current else {}), **changes}
+        if after == "completed" and (
+            not state.get("completion_evidence")
+            or any(task.status not in {"completed", "skipped"} for task in self.store.list_tasks(mission_id))
+        ):
+            raise OperationError(
+                "completion_unverified", "Completion requires evidence and no unfinished tasks."
+            )
+        revision = self.store.save_mission(
+            mission_id,
+            status=after,
+            snapshot=state,
+            expected_revision=expected_revision,
+        )
+        sequence = self.store.append_event(
+            mission_id=mission_id,
+            event_type=operation,
+            payload={"revision": revision, "status": after, "snapshot": state},
+        )
+        return {"mission_id": mission_id, "status": after, "revision": revision, "event_seq": sequence}
+
+    def statistics(self) -> dict:
+        with self.store.read_transaction():
+            return {
+                table: self.store.db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+                for table in (
+                    "memories",
+                    "entities",
+                    "mission_snapshots",
+                    "mission_tasks",
+                    "mission_events",
+                    "vault_operations",
+                )
+            }
+
+    def health(self) -> dict:
+        with self.store.read_transaction():
+            self.store.db.execute("SELECT rowid FROM memories_fts LIMIT 1").fetchone()
+            self.store.db.execute("SELECT 1 FROM vault_operations LIMIT 1").fetchone()
+            journal = self.store.db.execute("PRAGMA journal_mode").fetchone()[0]
+        return {"ready": True, "sqlite": sqlite3.sqlite_version, "journal_mode": journal, "fts5": True}

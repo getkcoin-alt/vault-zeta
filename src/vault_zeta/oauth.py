@@ -1,5 +1,7 @@
 """Protected resource discovery and token verification for the OAuth MCP endpoint."""
 
+import hashlib
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -10,10 +12,21 @@ from starlette.responses import JSONResponse, PlainTextResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 READ_SCOPE = "vault:read"
+WRITE_SCOPE = "vault:write"
+WRITE_TOOLS = frozenset({"memory_store", "memory_batch_store", "memory_update"})
+OAUTH_WRITE_SCOPE_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}")
+
+
 READ_TOOLS = frozenset({
     "memory_search", "memory_search_explain", "memory_list", "memory_lineage", "context_pack",
     "entity_get_memories", "task_list", "event_list", "mission_load", "mission_replay_events",
 })
+
+
+def write_resource(issuer: str, memory_scope: str) -> str:
+    if not OAUTH_WRITE_SCOPE_PATTERN.fullmatch(memory_scope):
+        raise ValueError("OAuth write memory scope must use 1 to 200 ASCII scope characters")
+    return issuer + "/mcp/oauth-write/" + hashlib.sha256(memory_scope.encode()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -21,9 +34,10 @@ class OAuthResource:
     issuer: str
     resource: str
     key: jwt.PyJWK = field(repr=False)
+    write_memory_scope: str | None = None
 
     @classmethod
-    def load(cls, issuer: str, resource: str, public_key: Path):
+    def load(cls, issuer: str, resource: str, public_key: Path, *, write_memory_scope: str | None = None):
         origin = urlsplit(issuer)
         url = urlsplit(resource)
         if (
@@ -32,7 +46,16 @@ class OAuthResource:
             or any(parsed.username is not None or parsed.query or parsed.fragment for parsed in (origin, url))
         ):
             raise ValueError("OAuth issuer and resource must use the same HTTPS origin and a dedicated MCP path")
-        return cls(issuer, resource, jwt.PyJWK.from_json(public_key.read_text(), algorithm="RS256"))
+        if write_memory_scope is not None and resource != write_resource(issuer, write_memory_scope):
+            raise ValueError("OAuth write resource must use the URL bound to its exact memory scope")
+        if write_memory_scope is None and url.path.startswith("/mcp/oauth-write/"):
+            raise ValueError("The scoped OAuth write resource requires an explicit memory scope")
+        return cls(issuer, resource, jwt.PyJWK.from_json(public_key.read_text(), algorithm="RS256"),
+                   write_memory_scope)
+
+    @property
+    def required_scopes(self) -> list[str]:
+        return [READ_SCOPE, WRITE_SCOPE] if self.write_memory_scope is not None else [READ_SCOPE]
 
     @property
     def metadata_path(self) -> str:
@@ -40,14 +63,15 @@ class OAuthResource:
 
     @property
     def challenge(self) -> str:
-        return f'Bearer resource_metadata="{self.issuer}{self.metadata_path}", scope="{READ_SCOPE}"'
+        scope = " ".join(self.required_scopes)
+        return f'Bearer resource_metadata="{self.issuer}{self.metadata_path}", scope="{scope}"'
 
     async def metadata(self, request):
         return JSONResponse({
             "resource": self.resource,
             "authorization_servers": [self.issuer],
             "bearer_methods_supported": ["header"],
-            "scopes_supported": [READ_SCOPE],
+            "scopes_supported": self.required_scopes,
             "resource_name": "Vault Zeta",
         })
 
@@ -63,7 +87,7 @@ class OAuthResource:
         if decoded["header"].get("typ") != "at+jwt" or claims["sub"] != "vault-owner":
             return 401
         scopes = claims.get("scope", "")
-        return 200 if isinstance(scopes, str) and READ_SCOPE in scopes.split() else 403
+        return 200 if isinstance(scopes, str) and set(self.required_scopes) <= set(scopes.split()) else 403
 
 
 class OAuthAccess:

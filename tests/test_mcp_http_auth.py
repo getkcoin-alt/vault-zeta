@@ -26,13 +26,13 @@ def server_command(transport):
 
 
 @contextmanager
-def running_server(tmp_path, transport, token):
+def running_server(tmp_path, transport, token, *args):
     env = {**os.environ, "VAULT_ZETA_DB": str(tmp_path / "vault.db"), "VAULT_ZETA_HTTP_TOKEN": token}
     log_path = tmp_path / "server.log"
     with (
         log_path.open("wb") as log,
         subprocess.Popen(
-            server_command(transport),
+            [*server_command(transport), *args],
             env=env,
             stdout=log,
             stderr=subprocess.STDOUT,
@@ -165,3 +165,36 @@ def test_network_transport_refuses_missing_or_invalid_config(tmp_path, transport
     assert process.returncode == 2
     assert b"VAULT_ZETA_HTTP_TOKEN" in process.stderr
     assert not db_path.exists()
+
+def test_scope_bound_streamable_http_accepts_a_real_authorized_write(tmp_path):
+    token = secrets.token_urlsafe(32)
+    initialize = {"id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {},
+        "clientInfo": {"name": "scope-acceptance", "version": "1"},
+    }}
+    with running_server(tmp_path, "streamable-http", token, "--memory-scope", "smoke") as port:
+        assert_auth_required(rpc(port, initialize))
+        headers = {"Authorization": f"Bearer {token}"}
+        opened = rpc(port, initialize, headers)
+        headers.update({"Mcp-Session-Id": opened[1]["Mcp-Session-Id"],
+                        "Mcp-Protocol-Version": rpc_result(opened)["protocolVersion"]})
+        assert rpc(port, {"method": "notifications/initialized"}, headers)[0] == 202
+        listed = rpc_result(rpc(port, {"id": 2, "method": "tools/list"}, headers))
+        tools = {tool["name"]: tool for tool in listed["tools"]}
+        assert {"memory_store", "memory_search"} <= tools.keys()
+        assert {"memory_delete", "bundle_import", "mission_save"}.isdisjoint(tools)
+        assert tools["memory_store"]["inputSchema"]["required"] == ["memory", "request_id"]
+        assert tools["memory_store"]["outputSchema"]["type"] == "object"
+
+        def call(sequence, name, arguments):
+            result = rpc_result(rpc(port, {"id": sequence, "method": "tools/call",
+                                           "params": {"name": name, "arguments": arguments}}, headers))
+            return json.loads(result["content"][0]["text"])
+
+        data = {"content": "Network scoped acceptance marker", "source": "acceptance fixture", "scope": "elsewhere"}
+        assert call(3, "memory_store", {"request_id": "real", "memory": data})["error"] == "forbidden_scope"
+        data["scope"] = "smoke"
+        saved = call(4, "memory_store", {"request_id": "real", "memory": data})
+        assert saved["ok"]
+        assert call(5, "memory_store", {"request_id": "real", "memory": data})["replayed"]
+        assert call(6, "memory_search", {"query": "acceptance"})["memories"][0]["id"] == saved["id"]

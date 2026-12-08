@@ -28,7 +28,7 @@ from .models import EventRecord, MissionSnapshot
 from .redact import assert_clean, assert_clean_structure
 from .store import RevisionConflict
 
-PROTOCOL_VERSION = "1.2.0"
+PROTOCOL_VERSION = "1.3.0"
 
 
 def utc_now_iso() -> str:
@@ -72,7 +72,12 @@ def export_bundle(
     *,
     vault_id: str = "vault-zeta",
 ) -> Path:
-    """Export the contents of a VaultZetaStore into a portable directory bundle."""
+    """Export a consistent SQLite snapshot into a portable directory bundle."""
+    with store.read_transaction():
+        return _export_bundle(store, output_dir, vault_id=vault_id)
+
+
+def _export_bundle(store, output_dir: str | Path, *, vault_id: str) -> Path:
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
 
@@ -103,6 +108,12 @@ def export_bundle(
                 "updated_at": m.updated_at,
                 "supersedes_id": m.supersedes_id,
                 "superseded_by": m.superseded_by,
+                "lifecycle": m.lifecycle,
+                "importance": m.importance,
+                "tags": list(m.tags),
+                "expires_at": m.expires_at,
+                "fact_key": m.fact_key,
+                "verified": m.verified,
             }
             f.write(json.dumps(d, ensure_ascii=False) + "\n")
 
@@ -283,7 +294,12 @@ def export_bundle(
 
 
 def import_bundle(store, input_dir: str | Path) -> dict[str, int]:
-    """Import a bundle directory into store with composite deduplication, entities, tasks, and provenance preservation."""
+    """Import a whole bundle or roll back every write on failure."""
+    with store.write_transaction():
+        return _import_bundle(store, input_dir)
+
+
+def _import_bundle(store, input_dir: str | Path) -> dict[str, int]:
     src = Path(input_dir)
     manifest_file = src / "manifest.json"
     if not manifest_file.is_file():
@@ -291,14 +307,30 @@ def import_bundle(store, input_dir: str | Path) -> dict[str, int]:
 
     manifest_data = json.loads(manifest_file.read_text(encoding="utf-8"))
     proto = manifest_data.get("protocol_version", "1.0.0")
-    if int(proto.split(".")[0]) != int(PROTOCOL_VERSION.split(".")[0]):
+    try:
+        version = tuple(int(part) for part in proto.split("."))
+    except (AttributeError, ValueError) as exc:
+        raise MalformedBundle("Invalid bundle protocol version") from exc
+    if not version or version[0] != int(PROTOCOL_VERSION.split(".")[0]):
         raise MalformedBundle(
             f"Incompatible bundle protocol {proto}, this engine speaks {PROTOCOL_VERSION}"
         )
 
+    preserve_memory_ids = version >= (1, 3)
+
     # 1. Memories
-    existing_rows = store.db.execute("SELECT content, scope, kind FROM memories").fetchall()
-    known_record_hashes = {record_hash(r[0], r[1], r[2]) for r in existing_rows}
+    existing_rows = store.db.execute("SELECT * FROM memories").fetchall()
+    existing_memories = [store._memory(row) for row in existing_rows]
+
+    def record_identity(content, kind, scope, source, fingerprint, fact_key, lifecycle):
+        return (record_hash(content, scope, kind), source, fingerprint, fact_key, lifecycle)
+
+    known_records = {
+        record_identity(m.content, m.kind, m.scope, m.source, m.source_fingerprint, m.fact_key, m.lifecycle): m.id
+        for m in existing_memories if not (m.supersedes_id or m.superseded_by or m.stale)
+    }
+    existing_ids = {m.id: m for m in existing_memories}
+    memory_id_map: dict[str, str] = {}
 
     memories_added = 0
     memories_skipped = 0
@@ -316,19 +348,31 @@ def import_bundle(store, input_dir: str | Path) -> dict[str, int]:
                 c = d["content"]
                 s = d.get("scope", "global")
                 k = d.get("kind", "semantic")
-                rh = d.get("record_sha256") or record_hash(c, s, k)
-
-                if rh in known_record_hashes:
+                reported_hash = d.get("record_sha256")
+                if reported_hash is not None and reported_hash != record_hash(c, s, k):
+                    raise MalformedBundle("A memory record hash does not match its content")
+                mem_id = d.get("id")
+                if preserve_memory_ids and (not isinstance(mem_id, str) or not mem_id.strip()):
+                    raise MalformedBundle("Bundle 1.3 memories require a stable ID")
+                s_id = d.get("supersedes_id")
+                s_by = d.get("superseded_by")
+                identity = record_identity(c, k, s, d.get("source"), d.get("source_fingerprint"),
+                                           d.get("fact_key"), d.get("lifecycle", "active"))
+                versioned = bool(s_id or s_by or d.get("stale"))
+                if mem_id in existing_ids:
+                    existing = existing_ids[mem_id]
+                    if (existing.content, existing.kind, existing.scope) != (c, k, s):
+                        raise MalformedBundle("A memory ID already identifies a different record")
+                    memory_id_map[mem_id] = mem_id
+                    memories_skipped += 1
+                    continue
+                if not preserve_memory_ids and not versioned and identity in known_records:
+                    if mem_id:
+                        memory_id_map[mem_id] = known_records[identity]
                     memories_skipped += 1
                     continue
 
-                mem_id = d.get("id")
-                s_id = d.get("supersedes_id")
-                s_by = d.get("superseded_by")
-                if s_id or s_by:
-                    deferred_lineage.append((mem_id, s_id, s_by))
-
-                store.add_memory(
+                added = store.add_memory(
                     kind=k,
                     content=c,
                     scope=s,
@@ -343,20 +387,33 @@ def import_bundle(store, input_dir: str | Path) -> dict[str, int]:
                     supersedes_id=None,
                     superseded_by=None,
                     reject_secrets=True,
+                    lifecycle=d.get("lifecycle", "active"),
+                    importance=float(d.get("importance", 0.5)),
+                    tags=d.get("tags") or (),
+                    expires_at=d.get("expires_at"),
+                    fact_key=d.get("fact_key"),
+                    verified=bool(d.get("verified", False)),
                 )
-                known_record_hashes.add(rh)
+                if s_id or s_by:
+                    deferred_lineage.append((added.id, s_id, s_by))
+                if mem_id:
+                    memory_id_map[mem_id] = added.id
+                existing_ids[added.id] = added
+                if not versioned:
+                    known_records[identity] = added.id
                 memories_added += 1
 
         if deferred_lineage:
-            with store._lock, store.db:
+            with store.write_transaction():
                 for mem_id, s_id, s_by in deferred_lineage:
                     store.db.execute(
                         "UPDATE memories SET supersedes_id = ?, superseded_by = ? WHERE id = ?",
-                        (s_id, s_by, mem_id),
+                        (memory_id_map.get(s_id, s_id), memory_id_map.get(s_by, s_by), mem_id),
                     )
 
     # 2. Entities
     entities_added = 0
+    entity_id_map: dict[str, str] = {}
     entities_file = src / "entities.jsonl"
     if entities_file.is_file():
         with entities_file.open(encoding="utf-8") as f:
@@ -365,8 +422,9 @@ def import_bundle(store, input_dir: str | Path) -> dict[str, int]:
                 if not line:
                     continue
                 d = json.loads(line)
+                assert_clean_structure([d["name"], d["type"], d.get("metadata")], "entity import")
                 meta_json = json.dumps(d.get("metadata") or {}, sort_keys=True, separators=(",", ":"))
-                with store._lock, store.db:
+                with store.write_transaction():
                     cursor = store.db.execute(
                         """
                         INSERT INTO entities (id, name, type, metadata_json, created_at)
@@ -377,6 +435,9 @@ def import_bundle(store, input_dir: str | Path) -> dict[str, int]:
                     )
                     if cursor.rowcount > 0:
                         entities_added += 1
+                    entity_id_map[d["id"]] = store.db.execute(
+                        "SELECT id FROM entities WHERE name = ? AND type = ?", (d["name"], d["type"]),
+                    ).fetchone()["id"]
 
     # 3. Memory-Entity Links
     links_added = 0
@@ -388,14 +449,16 @@ def import_bundle(store, input_dir: str | Path) -> dict[str, int]:
                 if not line:
                     continue
                 d = json.loads(line)
-                with store._lock, store.db:
+                assert_clean(d.get("relationship", "mentions"), "entity link import")
+                with store.write_transaction():
                     cursor = store.db.execute(
                         """
                         INSERT INTO memory_entities (memory_id, entity_id, relationship)
                         VALUES (?, ?, ?)
                         ON CONFLICT DO NOTHING
                         """,
-                        (d["memory_id"], d["entity_id"], d.get("relationship", "mentions")),
+                        (memory_id_map.get(d["memory_id"], d["memory_id"]),
+                         entity_id_map.get(d["entity_id"], d["entity_id"]), d.get("relationship", "mentions")),
                     )
                     if cursor.rowcount > 0:
                         links_added += 1
@@ -410,7 +473,9 @@ def import_bundle(store, input_dir: str | Path) -> dict[str, int]:
                 if not line:
                     continue
                 d = json.loads(line)
-                with store._lock, store.db:
+                assert_clean_structure([d["title"], d.get("description"), d.get("payload"), d.get("result")],
+                                       "task import")
+                with store.write_transaction():
                     cursor = store.db.execute(
                         """
                         INSERT INTO mission_tasks (
@@ -442,7 +507,7 @@ def import_bundle(store, input_dir: str | Path) -> dict[str, int]:
                 if not line:
                     continue
                 d = json.loads(line)
-                with store._lock, store.db:
+                with store.write_transaction():
                     cursor = store.db.execute(
                         """
                         INSERT INTO mission_task_deps (mission_id, task_id, depends_on_task_id)

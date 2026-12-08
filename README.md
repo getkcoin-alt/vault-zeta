@@ -289,3 +289,9 @@ Built around a simple belief: **intelligence without continuity keeps relearning
 ## License
 
 Apache License 2.0 — see [LICENSE](LICENSE).
+
+## Phase 1 engineering references
+
+- [Architecture audit](VAULT_AUDIT.md)
+- [Architecture](VAULT_ARCHITECTURE.md), [data schema](MEMORY_SCHEMA.md), [MCP contracts](MCP_TOOLS.md), and [security model](SECURITY_MODEL.md)
+- [Agent integration and deployment](AGENT_INTEGRATION.md) and [Phase 1 changelog](VAULT_CHANGELOG.md)
