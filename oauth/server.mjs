@@ -222,7 +222,7 @@ required autofocus></label> <button>Sign in</button></form>`, 200, callback);
     if (prompt.name === 'consent' && session?.accountId === account) {
       const description = writer
         ? `Allow this app to read, create, and version live memories in the ${writeMemoryScope} scope.`
-        : 'Allow this app to read memories and mission context from the staging vault.';
+        : 'Allow this app to read memories and mission context from this Vault Zeta server.';
       const actionLabel = writer ? 'Allow scoped read and write access' : 'Allow read access';
       return page(res, `Connect ${clientName}`, `<p>${description}</p>
         <form method="post"><button name="action" value="allow">${actionLabel}</button>

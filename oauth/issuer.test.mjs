@@ -60,7 +60,7 @@ function localRequest(port, jar, path, form) {
   });
 }
 
-test('OAuth issuer separates read and scoped write consent, audiences and token grants', { timeout: 20000 }, async t => {
+async function verifyIssuer(t, scopedWriterEnabled) {
   const dir = await mkdtemp(join(tmpdir(), 'vault-zeta-issuer-'));
   const password = randomBytes(24).toString('hex');
   const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -86,9 +86,12 @@ test('OAuth issuer separates read and scoped write consent, audiences and token 
   portProbe.close();
   await once(portProbe, 'close');
   const serverPath = new URL('./server.mjs', import.meta.url);
+  const env = { ...process.env, PORT: String(port), STATE_DIRECTORY: dir, CREDENTIALS_DIRECTORY: dir,
+    VAULT_ZETA_OAUTH_ISSUER: issuer };
+  delete env.VAULT_ZETA_OAUTH_WRITE_MEMORY_SCOPE;
+  if (scopedWriterEnabled) env.VAULT_ZETA_OAUTH_WRITE_MEMORY_SCOPE = vaultScope;
   const child = spawn(process.execPath, ['--import', fetchHook, fileURLToPath(serverPath)], {
-    env: { ...process.env, PORT: String(port), STATE_DIRECTORY: dir, CREDENTIALS_DIRECTORY: dir,
-      VAULT_ZETA_OAUTH_ISSUER: issuer, VAULT_ZETA_OAUTH_WRITE_MEMORY_SCOPE: vaultScope },
+    env,
     stdio: ['ignore', 'ignore', 'pipe'],
   });
   let stderr = '';
@@ -123,6 +126,13 @@ test('OAuth issuer separates read and scoped write consent, audiences and token 
       code_challenge: createHash('sha256').update(verifier).digest('base64url'),
     });
     let result = await localRequest(port, jar, '/oauth/authorize?' + query);
+    if (resource === writer && !scopedWriterEnabled) {
+      const target = result.location ? new URL(result.location, issuer) : null;
+      assert.equal(target?.searchParams.get('error') || (result.body.includes('(invalid_target).') && 'invalid_target'),
+        'invalid_target', result.body);
+      assert.ok(!target?.searchParams.has('code'));
+      return;
+    }
     let sawConsent = false;
     let callback;
     for (let step = 0; step < 12; step++) {
@@ -142,6 +152,7 @@ test('OAuth issuer separates read and scoped write consent, audiences and token 
           const expected = resource === writer ? 'Allow scoped read and write access' : 'Allow read access';
           assert.ok(result.body.includes(expected), result.body);
           if (resource === writer) assert.ok(result.body.includes(vaultScope));
+          else assert.ok(result.body.includes('from this Vault Zeta server.'));
           result = await localRequest(port, jar, target.pathname, { action: approve ? 'allow' : 'deny' });
         }
       }
@@ -168,6 +179,15 @@ test('OAuth issuer separates read and scoped write consent, audiences and token 
   }
 
   assert.deepEqual(await authorize(reader, 'vault:read vault:write', true), new Set(['vault:read']));
-  await authorize(writer, 'vault:read', false);
-  assert.deepEqual(await authorize(writer, 'vault:read', true), new Set(['vault:read', 'vault:write']));
-});
+  if (scopedWriterEnabled) {
+    await authorize(writer, 'vault:read', false);
+    assert.deepEqual(await authorize(writer, 'vault:read', true), new Set(['vault:read', 'vault:write']));
+  } else {
+    await authorize(writer, 'vault:read vault:write', true);
+  }
+}
+
+test('OAuth issuer separates read and scoped write consent, audiences and token grants', { timeout: 20000 },
+  t => verifyIssuer(t, true));
+test('OAuth issuer rejects writer authorization when the writer is disabled', { timeout: 20000 },
+  t => verifyIssuer(t, false));
