@@ -14,3 +14,4 @@ venv/
 *.db-shm
 .pytest_cache/
 .ruff_cache/
+oauth/node_modules/

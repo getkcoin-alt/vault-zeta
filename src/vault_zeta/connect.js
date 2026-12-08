@@ -17,9 +17,12 @@ async function copyText(text, label) {
 
 if (copyStatus && dialog && fallback) {
   dialog.addEventListener("close", () => { fallback.value = ""; });
-  document.querySelector("[data-copy-url]").addEventListener("click", () => {
-    copyText(document.querySelector("#mcp-url").textContent, "MCP URL");
-  });
+  for (const button of document.querySelectorAll("[data-copy-url]")) {
+    button.addEventListener("click", () => {
+      const url = document.getElementById(button.dataset.copyUrl);
+      copyText(url.textContent, url.id === "oauth-url" ? "OAuth URL" : "MCP URL");
+    });
+  }
   for (const button of document.querySelectorAll("[data-prompt]")) {
     button.addEventListener("click", () => {
       const prompt = document.getElementById("prompt-" + button.dataset.prompt);

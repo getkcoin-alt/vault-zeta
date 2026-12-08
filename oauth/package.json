@@ -1,0 +1,7 @@
+{
+  "name": "vault-zeta-oauth",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "dependencies": { "oidc-provider": "9.16.1" }
+}
