@@ -120,6 +120,10 @@ def test_opt_in_oauth_writer_requires_both_scopes_and_the_scope_bound_audience(t
         listed = client.post("/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         tools = {item["name"]: item for item in listed.json()["result"]["tools"]}
         assert {"memory_delete", "memory_restore", "entity_upsert", "mission_create", "bundle_export"}.isdisjoint(tools)
+        assert all(tool["annotations"]["title"] for tool in tools.values())
+        for name, parameter in [("memory_store", "memory"), ("memory_validate", "memory"),
+                                ("memory_update", "replacement")]:
+            assert tools[name]["inputSchema"]["properties"][parameter]["type"] == "object"
         assert tools["memory_store"]["annotations"]["readOnlyHint"] is False
         assert tools["memory_store"]["_meta"]["securitySchemes"] == [
             {"type": "oauth2", "scopes": ["vault:read", "vault:write"]},

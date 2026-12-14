@@ -93,6 +93,23 @@ HTTP_TOKEN_ENV = "VAULT_ZETA_HTTP_TOKEN"
 HTTP_TOKEN_PATTERN = re.compile(r"[A-Za-z0-9._~+/-]{32,}=*")
 
 
+OAUTH_TOOL_TITLES = {
+    "context_pack": "Build a context pack",
+    "memory_batch_store": "Save multiple memories",
+    "memory_conflict_detect": "Find conflicting memories",
+    "memory_get": "Read a memory",
+    "memory_list": "List memories",
+    "memory_related": "Find related memories",
+    "memory_search": "Search memories",
+    "memory_search_explain": "Explain memory search results",
+    "memory_store": "Save a memory",
+    "memory_update": "Update a memory",
+    "memory_validate": "Validate a proposed memory",
+    "vault_capabilities": "List vault capabilities",
+    "vault_health": "Check vault health",
+}
+
+
 class _BearerTokenAuth:
     def __init__(self, app: ASGIApp, *, token: bytes) -> None:
         self.app = app
@@ -148,12 +165,30 @@ class _VaultMCP(FastMCP):
                 **(kwargs.get("meta") or {}),
                 "securitySchemes": [{"type": "oauth2", "scopes": self._oauth.required_scopes}],
             }
+            title = OAUTH_TOOL_TITLES.get(name, name.replace("_", " ").capitalize())
+            kwargs["title"] = title
             kwargs["annotations"] = ToolAnnotations(
+                title=title,
                 readOnlyHint=not mutates, destructiveHint=False, idempotentHint=mutates, openWorldHint=False,
             )
         result = super().add_tool(fn, *args, **kwargs)
         self.tool_names.add(name)
         return result
+
+    async def list_tools(self):
+        tools = await super().list_tools()
+        if self._oauth is None:
+            return tools
+        # Directory clients inspect top-level parameter types without resolving local references.
+        for tool in tools:
+            schema = tool.input_schema
+            for parameter in schema.get("properties", {}).values():
+                ref = parameter.get("$ref", "")
+                if ref.startswith("#/$defs/"):
+                    definition = schema.get("$defs", {}).get(ref.removeprefix("#/$defs/"), {})
+                    if "type" in definition:
+                        parameter.setdefault("type", definition["type"])
+        return tools
 
     def _protect_http(self, app: Starlette) -> Starlette:
         if self._oauth is not None:
