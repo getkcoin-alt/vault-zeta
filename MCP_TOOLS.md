@@ -4,6 +4,7 @@ The [generated MCP schemas](docs/mcp-tool-schemas.json) are the exact owner `too
 
 | Tool | Result |
 | --- | --- |
+| `context_pack` | Citable records for a decision. Includes the packed count, the number of retrieved records omitted for the character budget, and a delimited text block. |
 | `memory_store` | Memory ID, duplicate flag, and replay flag |
 | `memory_batch_store` | One ID and duplicate flag per submitted memory, from an atomic transaction |
 | `memory_get` | Scoped record, lifecycle and verification state, and entity relationships |
@@ -24,3 +25,13 @@ The [generated MCP schemas](docs/mcp-tool-schemas.json) are the exact owner `too
 Request IDs identify one logical write within a principal and tool. Retry with the same ID and arguments after transport loss. A reused ID with different arguments returns `idempotency_conflict`. A competing update to a replaced record returns `revision_conflict`. New structured tools return an object with `ok` and fields listed above, or `ok: false`, a stable `error` code, and a safe `message`. MCP schema failures use the SDK's normal tool-error response before operation logic runs. Legacy JSON-as-text fields remain available to clients that use them.
 
 The default owner profile includes destructive recovery operations. Scope-bound bearer and OAuth writer tools include retrieval, validation, storage, batches, and version updates. Read-only OAuth clients retain search, explain, context, list, entity memories, lineage, mission load, task/event list, and mission replay.
+
+## Reading a context pack
+
+Each entry carries its memory ID, source, scope, lifecycle or verification state, and recording time. An expiry appears when the writer supplied one. Recording time tells you when Vault Zeta stored the version. For time-sensitive decisions, check the underlying source. The writer's confidence is a self-report.
+
+When two live records in the same scope share a fact key but contain different text, the pack returns their matching references and withholds the disputed claim text. This also applies when only one side matches the query. Use `memory_search` or, where available, `memory_conflict_detect` to inspect the evidence. Agreement across differently worded records and contradictions between unkeyed records require independent review.
+
+Unverified records can supply leads. Expired, stale and superseded records stay out of the pack. A handoff can establish who made a decision or what someone previously approved. The receiving session supplies its own identity and current grant.
+
+The [decision evaluation](docs/decision-evaluation.md) compares how two models used the same handoff with and without these cues.
