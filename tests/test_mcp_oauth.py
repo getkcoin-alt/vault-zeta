@@ -69,6 +69,7 @@ def test_oauth_resource_metadata_access_and_tools(tmp_path):
         response = client.post("/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         tools = {tool["name"]: tool for tool in response.json()["result"]["tools"]}
         assert "memory_search" in tools
+        assert "mission_record_outcome" not in tools
         assert {"memory_save", "memory_delete", "bundle_import", "bundle_export"}.isdisjoint(tools)
         for tool in tools.values():
             assert tool["annotations"]["readOnlyHint"] is True
@@ -130,6 +131,7 @@ def test_opt_in_oauth_writer_requires_both_scopes_and_the_scope_bound_audience(t
         client.headers["Mcp-Protocol-Version"] = initialized.json()["result"]["protocolVersion"]
         listed = client.post("/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         tools = {item["name"]: item for item in listed.json()["result"]["tools"]}
+        assert "mission_record_outcome" not in tools
         assert {"memory_delete", "memory_restore", "entity_upsert", "mission_create", "bundle_export"}.isdisjoint(tools)
         assert all(tool["annotations"]["title"] for tool in tools.values())
         for name, parameter in [("memory_store", "memory"), ("memory_validate", "memory"),

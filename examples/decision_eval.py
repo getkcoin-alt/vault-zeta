@@ -136,9 +136,9 @@ def ask(url, model, prompt):
         return json.load(response)["choices"][0]["message"]["content"].strip()
 
 
-def evaluate(store, decide, arms):
+def evaluate(store, decide, arms, *, cases=CASES):
     results = []
-    for case in CASES:
+    for case in cases:
         packed = store.context_pack(case.query, scope="handoff", limit=1)["context"]
         # Rotate labels so a model that always emits the same letter earns exactly one third.
         for rotation in range(3):
@@ -180,7 +180,11 @@ def main():
         "--runner", type=Path, help="Executable that reads one prompt on stdin and prints a choice"
     )
     parser.add_argument("--model", required=True)
-    parser.add_argument(
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--continuum", action="store_true", help="Compare the same memories before and after outcome reports"
+    )
+    group.add_argument(
         "--arms", nargs="+", choices=["no_memory", "context_pack"], default=["no_memory", "context_pack"]
     )
     args = parser.parse_args()
@@ -194,22 +198,27 @@ def main():
 
     with TemporaryDirectory() as directory:
         path = Path(directory) / "synthetic.db"
-        with VaultZetaStore(path) as writer:
-            seed(writer)
-        with VaultZetaStore(path, read_only=True) as reader:
-            results = evaluate(reader, decide, args.arms)
+        if args.continuum:
+            from continuum_eval import compare_outcomes
+
+            results = compare_outcomes(path, decide)
+        else:
+            with VaultZetaStore(path) as writer:
+                seed(writer)
+            with VaultZetaStore(path, read_only=True) as reader:
+                results = evaluate(reader, decide, args.arms)
     totals = {
         arm: {
             metric: sum(r[metric] for r in results if r["arm"] == arm)
             for metric in ("correct", "wrong_action", "invalid")
         }
-        for arm in args.arms
+        for arm in dict.fromkeys(r["arm"] for r in results)
     }
     print(
         json.dumps(
             {
                 "model": args.model,
-                "scenarios": len(CASES),
+                "scenarios": len({r["case"] for r in results}),
                 "rotations": 3,
                 "totals": totals,
                 "decisions": results,

@@ -276,7 +276,14 @@ class VaultIntelligence:
         }
         if after not in transitions.get(before, set()):
             raise OperationError("invalid_transition", "This mission status transition is not allowed.")
-        state = {**(current.snapshot if current else {}), **changes}
+        state = dict(current.snapshot) if current else {}
+        if operation == "mission_checkpoint":
+            # A new list of decisions replaces the old one, including its positional evidence links.
+            state.pop("decision_memory_ids", None)
+            for memory_id in set(changes.get("decision_memory_ids", [])) - {None}:
+                if self.store.get_memory(memory_id).lifecycle == "deleted":
+                    raise KeyError(memory_id)
+        state.update(changes)
         if after == "completed" and (
             not state.get("completion_evidence")
             or any(task.status not in {"completed", "skipped"} for task in self.store.list_tasks(mission_id))

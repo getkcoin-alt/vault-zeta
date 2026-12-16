@@ -17,7 +17,8 @@ The [generated MCP schemas](docs/mcp-tool-schemas.json) are the exact owner `too
 | `memory_validate` | Validity under the current scope and provenance rules, without writes |
 | `entity_upsert` | ID and replay flag after creating an entity or merging its metadata |
 | `entity_link` | Existing link result. An optional request ID enables receipt replay. |
-| `mission_create`, `mission_update`, `mission_checkpoint` | Mission ID, status, snapshot revision, event sequence, and replay flag |
+| `mission_create`, `mission_update`, `mission_checkpoint` | Mission ID, status, snapshot revision, event sequence, and replay flag. A checkpoint can pin one memory version per decision. |
+| `mission_record_outcome` | Owner-only. Links a checkpoint decision, a later terminal task event and a cited observation to a memory version. Returns a portable evidence ID and a local journal sequence. |
 | `mission_resume` | Latest checkpoint and recovery plan, with no task changes |
 | `vault_status` | Existing owner status, path, and counts |
 | `vault_statistics`, `vault_capabilities`, `vault_health` | Counts, permission profile and inventory, or dependency readiness |
@@ -35,3 +36,5 @@ When two live records in the same scope share a fact key but contain different t
 Unverified records can supply leads. Expired, stale and superseded records stay out of the pack. A handoff can establish who made a decision or what someone previously approved. The receiving session supplies its own identity and current grant.
 
 The [decision evaluation](docs/decision-evaluation.md) compares how two models used the same handoff with and without these cues.
+
+When the owner has recorded subsequent observations, a matching memory also carries their counts, cited examples and guidance for reuse. See the [Continuum workflow and evidence](docs/continuum.md).

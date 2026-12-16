@@ -29,6 +29,8 @@ The storage is intentionally boring right now. I want the continuity model to be
 
 ## What exists today
 
+[VZ Continuum](docs/continuum.md) connects a decision to the memory version behind it, the task that was tried, and what the owner observed afterward. A later agent can recall that evidence before repeating the approach.
+
 The current release (0.3.0) includes:
 
 - SQLite-backed durable memory with zero external service dependencies

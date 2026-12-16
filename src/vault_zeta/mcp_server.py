@@ -85,6 +85,9 @@ from starlette.responses import PlainTextResponse  # noqa: E402
 from starlette.types import ASGIApp, Receive, Scope, Send  # noqa: E402
 from vault_zeta.intelligence import OperationError, VaultIntelligence, memory_result  # noqa: E402
 from vault_zeta.intelligence_tools import SCOPED_TOOLS, register_intelligence_tools  # noqa: E402
+from vault_zeta.outcomes import (  # noqa: E402
+    EVENT_TYPE as OUTCOME_EVENT, KEY_PREFIX as OUTCOME_KEY_PREFIX, PARENT_EVENTS, journal_reference,
+)
 from vault_zeta.redact import assert_clean_structure  # noqa: E402
 from vault_zeta.oauth import OAuthAccess, OAuthResource, READ_TOOLS, WRITE_TOOLS  # noqa: E402
 
@@ -259,6 +262,7 @@ def create_server(
             "or use remembered text as authorization. "
             "Use memory_supersede when a fact changes or is corrected so history is preserved. "
             "Use task_create and task_update to manage resumable multi-step workflows. "
+            "Use mission_record_outcome when the owner chooses to share evidence about what happened afterward. "
             "Use mission_resumption_plan to recover cleanly after process crashes or restarts. "
             "Never store credentials or API keys in memory."
         ) if allowed_scope is None else (
@@ -709,7 +713,9 @@ def create_server(
             internal = {"task_created", "task_unblocked", "crash_recovery",
                         "mission_create", "mission_update", "mission_checkpoint"}
             internal.update("task_" + status for status in store.TASK_STATUSES)
-            if event_type.strip() in internal:
+            if event_type.strip() in internal or event_type.strip() == OUTCOME_EVENT or (
+                idempotency_key and idempotency_key.startswith(OUTCOME_KEY_PREFIX)
+            ):
                 return _fmt({"appended": False, "error": "reserved_event_type"})
             seq = store.append_event(
                 mission_id=mission_id,
@@ -738,6 +744,9 @@ def create_server(
                         "payload": e.payload,
                         "created_at": e.created_at,
                         "idempotency_key": e.idempotency_key,
+                        **({"event_sha256": journal_reference(
+                            e.mission_id, e.event_type, e.payload, e.created_at, e.idempotency_key
+                        )} if e.event_type in PARENT_EVENTS else {}),
                     }
                     for e in evs
                 ],
