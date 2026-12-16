@@ -66,7 +66,7 @@
   },
   {
     "name": "context_pack",
-    "description": "Return model-ready recalled context safely wrapped in <vault_memories>.",
+    "description": "Recall sourced facts and unverified leads for a decision. Known conflicts omit claim text.",
     "inputSchema": {
       "properties": {
         "query": {
@@ -1814,7 +1814,7 @@
   },
   {
     "name": "mission_checkpoint",
-    "description": "Record progress and decisions in a durable revisioned checkpoint.",
+    "description": "Checkpoint decisions. Optionally supply one memory version ID or null per decision, in order.",
     "inputSchema": {
       "properties": {
         "mission_id": {
@@ -1846,6 +1846,31 @@
           "maxItems": 100,
           "title": "Decisions",
           "type": "array"
+        },
+        "decision_memory_ids": {
+          "anyOf": [
+            {
+              "items": {
+                "anyOf": [
+                  {
+                    "maxLength": 200,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "maxItems": 100,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Decision Memory Ids"
         }
       },
       "required": [
@@ -1977,6 +2002,100 @@
       ],
       "title": "mission_loadOutput",
       "type": "object"
+    }
+  },
+  {
+    "name": "mission_record_outcome",
+    "description": "Record the observed effects of a completed or failed task for the owner. Link the original\ndecision and memory version. Readers of that memory scope can see the observation, source and result.",
+    "inputSchema": {
+      "properties": {
+        "mission_id": {
+          "maxLength": 200,
+          "minLength": 1,
+          "title": "Mission Id",
+          "type": "string"
+        },
+        "checkpoint_seq": {
+          "minimum": 1,
+          "title": "Checkpoint Seq",
+          "type": "integer"
+        },
+        "decision_index": {
+          "description": "Zero-based position in the checkpoint decisions",
+          "minimum": 0,
+          "title": "Decision Index",
+          "type": "integer"
+        },
+        "action_seq": {
+          "minimum": 1,
+          "title": "Action Seq",
+          "type": "integer"
+        },
+        "memory_id": {
+          "maxLength": 200,
+          "minLength": 1,
+          "title": "Memory Id",
+          "type": "string"
+        },
+        "scope": {
+          "maxLength": 200,
+          "minLength": 1,
+          "title": "Scope",
+          "type": "string"
+        },
+        "result": {
+          "enum": [
+            "succeeded",
+            "failed",
+            "inconclusive"
+          ],
+          "title": "Result",
+          "type": "string"
+        },
+        "observation": {
+          "maxLength": 500,
+          "minLength": 1,
+          "title": "Observation",
+          "type": "string"
+        },
+        "source": {
+          "maxLength": 500,
+          "minLength": 1,
+          "title": "Source",
+          "type": "string"
+        },
+        "request_id": {
+          "maxLength": 128,
+          "minLength": 1,
+          "title": "Request Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "mission_id",
+        "checkpoint_seq",
+        "decision_index",
+        "action_seq",
+        "memory_id",
+        "scope",
+        "result",
+        "observation",
+        "source",
+        "request_id"
+      ],
+      "title": "mission_record_outcomeArguments",
+      "type": "object"
+    },
+    "outputSchema": {
+      "additionalProperties": true,
+      "title": "mission_record_outcomeDictOutput",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     }
   },
   {

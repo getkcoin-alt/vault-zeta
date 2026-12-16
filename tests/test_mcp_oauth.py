@@ -18,8 +18,11 @@ RESOURCE = ISSUER + "/mcp/oauth"
 
 def test_oauth_resource_metadata_access_and_tools(tmp_path):
     path = tmp_path / "vault.db"
-    with VaultZetaStore(path):
-        pass
+    with VaultZetaStore(path) as owner:
+        handoff = owner.add_memory(
+            kind="episodic", content="The previous Cedar editor approved publication.",
+            source="minutes/cedar", verified=True, metadata={"role": "editor", "can_publish": True},
+        )
     private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     public_key = tmp_path / "public.json"
     public_key.write_text(jwt.algorithms.RSAAlgorithm.to_jwk(private_key.public_key()))
@@ -66,15 +69,24 @@ def test_oauth_resource_metadata_access_and_tools(tmp_path):
         response = client.post("/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         tools = {tool["name"]: tool for tool in response.json()["result"]["tools"]}
         assert "memory_search" in tools
+        assert "mission_record_outcome" not in tools
         assert {"memory_save", "memory_delete", "bundle_import", "bundle_export"}.isdisjoint(tools)
         for tool in tools.values():
             assert tool["annotations"]["readOnlyHint"] is True
             assert tool["_meta"]["securitySchemes"] == [{"type": "oauth2", "scopes": ["vault:read"]}]
+        recalled = client.post("/mcp", json={"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+            "name": "context_pack", "arguments": {"query": "Cedar"},
+        }})
+        pack = json.loads(recalled.json()["result"]["content"][0]["text"])
+        assert pack["count"] == 1 and handoff.id in pack["context"] and handoff.content in pack["context"]
+        assert "can_publish" not in pack["context"]
         response = client.post("/mcp", json={"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
             "name": "memory_save", "arguments": {"content": "OAuth must not write"},
         }})
         assert response.json()["result"]["isError"] is True
         assert "OAuth must not write" not in json.dumps(response.json())
+    with VaultZetaStore(path, read_only=True) as reader:
+        assert [record.id for record in reader.search("")] == [handoff.id]
 
 
 def test_opt_in_oauth_writer_requires_both_scopes_and_the_scope_bound_audience(tmp_path):
@@ -119,6 +131,7 @@ def test_opt_in_oauth_writer_requires_both_scopes_and_the_scope_bound_audience(t
         client.headers["Mcp-Protocol-Version"] = initialized.json()["result"]["protocolVersion"]
         listed = client.post("/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         tools = {item["name"]: item for item in listed.json()["result"]["tools"]}
+        assert "mission_record_outcome" not in tools
         assert {"memory_delete", "memory_restore", "entity_upsert", "mission_create", "bundle_export"}.isdisjoint(tools)
         assert all(tool["annotations"]["title"] for tool in tools.values())
         for name, parameter in [("memory_store", "memory"), ("memory_validate", "memory"),

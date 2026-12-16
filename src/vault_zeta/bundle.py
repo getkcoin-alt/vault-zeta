@@ -25,6 +25,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from .models import EventRecord, MissionSnapshot
+from .outcomes import EVENT_TYPE as OUTCOME_EVENT, validate_imported_outcomes
 from .redact import assert_clean, assert_clean_structure
 from .store import RevisionConflict
 
@@ -530,6 +531,7 @@ def _import_bundle(store, input_dir: str | Path) -> dict[str, int]:
 
     events_added = 0
     events_skipped = 0
+    outcomes_by_mission = {}
     events_file = src / "events.jsonl"
     if events_file.is_file():
         with events_file.open(encoding="utf-8") as f:
@@ -539,6 +541,8 @@ def _import_bundle(store, input_dir: str | Path) -> dict[str, int]:
                     continue
                 d = json.loads(line)
                 payload_json = json.dumps(d.get("payload") or {}, sort_keys=True, separators=(",", ":"))
+                if d["event_type"] == OUTCOME_EVENT:
+                    outcomes_by_mission.setdefault(d["mission_id"], []).append(d)
                 eh = hashlib.sha256(
                     f"{d['mission_id']}::{d['event_type']}::{payload_json}::{d.get('created_at', '')}".encode()
                 ).hexdigest()
@@ -557,6 +561,9 @@ def _import_bundle(store, input_dir: str | Path) -> dict[str, int]:
                 )
                 known_event_hashes.add(eh)
                 events_added += 1
+
+    for mission_id, outcomes in outcomes_by_mission.items():
+        validate_imported_outcomes(store, mission_id, outcomes)
 
     # 6. Snapshots
     snapshots_added = 0

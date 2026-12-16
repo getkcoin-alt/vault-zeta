@@ -29,6 +29,8 @@ The storage is intentionally boring right now. I want the continuity model to be
 
 ## What exists today
 
+[VZ Continuum](docs/continuum.md) connects a decision to the memory version behind it, the task that was tried, and what the owner observed afterward. A later agent can recall that evidence before repeating the approach.
+
 The current release (0.3.0) includes:
 
 - SQLite-backed durable memory with zero external service dependencies
@@ -42,7 +44,7 @@ The current release (0.3.0) includes:
 - Entity indexing and relationship tracking (`entities`, `memory_entities`)
 - Explainable retrieval ranking with BM25 score, confidence weight, and recency breakdown (`search_explain`)
 - Ground-truth retrieval evaluation and benchmarking harness (`eval.py`, MRR, Precision@K, Recall@K)
-- Untrusted data boundary context packaging (`context_pack`) to prevent memory-based prompt injections
+- Citable context packs that label unverified leads and withhold the text of known conflicting claims
 - Automatic secret and credential leak detection (`redact.py`) across content, metadata, payloads, and snapshots
 - Portable directory bundle export (`bundle_export`) and deduplicated import (`bundle_import`) with v1.2.0 task graphs
 - Durable mission snapshots with optimistic revision checks
@@ -223,7 +225,7 @@ PKCE. Use the OAuth endpoint URL when creating the custom connector.
 | `memory_mark_stale` | Mark memories stale when their source file or document fingerprint changes. |
 | `entity_link` | Link a memory to a named entity (technology, repo, policy, concept) with a relationship. |
 | `entity_get_memories` | Retrieve all active memories referencing a given entity. |
-| `context_pack` | Return recalled facts formatted safely within `<vault_memories>` prompt injection boundaries. |
+| `context_pack` | Return scoped evidence, leads and disputed references for a decision. See the [decision evaluation](docs/decision-evaluation.md). |
 | `task_create` | Create a task node in a mission's DAG with dependency and cycle validation. |
 | `task_update` | Update task execution status with automatic cascade unblocking of downstream dependents. |
 | `task_list` | List tasks for a mission, optionally filtered by status (pending, running, completed). |

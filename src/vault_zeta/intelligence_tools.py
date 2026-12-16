@@ -12,6 +12,7 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from .intelligence import MemoryInput, OperationError, VaultIntelligence
+from .outcomes import Result, record_outcome
 from .redact import SecretInVault, assert_clean_structure
 from .store import RevisionConflict
 
@@ -254,11 +255,16 @@ def register_intelligence_tools(server, api: VaultIntelligence):
         request_id: RequestID,
         progress: dict[str, Any],
         decisions: Annotated[list[str], Field(max_length=100)],
+        decision_memory_ids: Annotated[list[Identifier | None], Field(max_length=100)] | None = None,
     ) -> dict[str, Any]:
-        """Record progress and decisions in a durable revisioned checkpoint."""
+        """Checkpoint decisions. Optionally supply one memory version ID or null per decision, in order."""
         if any(not item.strip() or len(item) > 2000 for item in decisions):
             raise ValueError("Each decision must contain 1 to 2000 characters")
         changes = {"progress": progress, "decisions": decisions}
+        if decision_memory_ids is not None:
+            if len(decision_memory_ids) != len(decisions):
+                raise ValueError("Provide one memory ID or null per decision")
+            changes["decision_memory_ids"] = decision_memory_ids
         return api.run(
             "mission_checkpoint",
             request_id,
@@ -273,6 +279,30 @@ def register_intelligence_tools(server, api: VaultIntelligence):
         if plan.revision == 0:
             raise KeyError(mission_id)
         return {"plan": asdict(plan), "running_tasks_reset": False, "content_is_untrusted": True}
+
+    @tool()
+    def mission_record_outcome(
+        mission_id: Identifier,
+        checkpoint_seq: Revision,
+        decision_index: Annotated[int, Field(ge=0, description="Zero-based position in the checkpoint decisions")],
+        action_seq: Revision,
+        memory_id: Identifier,
+        scope: Identifier,
+        result: Result,
+        observation: Annotated[str, Field(min_length=1, max_length=500)],
+        source: Annotated[str, Field(min_length=1, max_length=500)],
+        request_id: RequestID,
+    ) -> dict[str, Any]:
+        """Record the observed effects of a completed or failed task for the owner. Link the original
+        decision and memory version. Readers of that memory scope can see the observation, source and result."""
+        arguments = {
+            "mission_id": mission_id, "checkpoint_seq": checkpoint_seq, "decision_index": decision_index,
+            "action_seq": action_seq, "memory_id": memory_id, "scope": scope,
+            "result": result, "observation": observation, "source": source,
+        }
+        return api.run(
+            "mission_record_outcome", request_id, arguments, lambda: record_outcome(api.store, **arguments)
+        )
 
     @tool(read=True)
     def vault_statistics() -> dict[str, Any]:
