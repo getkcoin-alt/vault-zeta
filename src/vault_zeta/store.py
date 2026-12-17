@@ -249,6 +249,9 @@ class VaultZetaStore:
                 )
             """)
 
+            migration = Path(__file__).with_name("migrations") / "001_memory_provenance.sql"
+            self.db.execute(migration.read_text(encoding="utf8"))
+
     @property
     def memory_extensions(self) -> bool:
         if not self._has_memory_extensions:

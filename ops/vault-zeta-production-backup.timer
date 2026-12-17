@@ -1,0 +1,9 @@
+[Unit]
+Description=Daily verified local backup of Vault Zeta production
+
+[Timer]
+OnCalendar=*-*-* 22:00:00 UTC
+Persistent=yes
+
+[Install]
+WantedBy=timers.target

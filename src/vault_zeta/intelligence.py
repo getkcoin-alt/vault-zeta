@@ -11,6 +11,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .agent_policy import AgentGrant
 from .models import MemoryRecord
 from .redact import assert_clean_structure
 from .store import RevisionConflict, VaultZetaStore
@@ -38,6 +39,14 @@ class MemoryInput(BaseModel):
     fact_key: str | None = Field(None, min_length=1, max_length=200)
     verified: bool = False
     metadata: dict[str, Any] = Field(default_factory=dict)
+    claim_type: Literal["user_claim", "inference", "hypothesis"] | None = None
+    source_session: str | None = Field(None, min_length=1, max_length=200)
+    source_mission: str | None = Field(None, min_length=1, max_length=200)
+
+    def receipt_payload(self):
+        # Old requests retain their canonical hashes after an upgrade.
+        new_fields = ("claim_type", "source_session", "source_mission")
+        return self.model_dump(mode="json", exclude={k for k in new_fields if getattr(self, k) is None})
 
 
 def memory_result(record: MemoryRecord) -> dict[str, Any]:
@@ -50,10 +59,48 @@ def memory_result(record: MemoryRecord) -> dict[str, Any]:
 
 
 class VaultIntelligence:
-    def __init__(self, store: VaultZetaStore, allowed_scope: str | None):
+    def __init__(self, store: VaultZetaStore, allowed_scope: str | None, grant: AgentGrant | None = None):
+        self.grant = grant
         self.store = store
         self.allowed_scope = allowed_scope
         self.principal = "owner" if allowed_scope is None else "scope/" + allowed_scope
+
+        self.receipt_principal = self.principal
+        if grant is not None:
+            self.principal = "agent/" + grant.agent
+            authority = {"scope": grant.scope, "mission": grant.mission, "actions": sorted(grant.actions)}
+            domain = hashlib.sha256(self.encode_json(authority).encode()).hexdigest()
+            self.receipt_principal = self.principal + "@" + domain
+
+    def check_mission(self, mission_id):
+        if self.grant is not None and self.grant.mission != mission_id:
+            raise OperationError("forbidden_mission", "The mission is outside this listener's grant.")
+
+    def provenance(self, record):
+        row = self.store.db.execute(
+            "SELECT principal, reported_session, mission_id, claim_type, imported FROM memory_version_provenance "
+            "WHERE memory_id = ?", (record.id,)
+        ).fetchone()
+        if row:
+            data = dict(row)
+            if data.pop("imported"):
+                data["reported_principal"] = data["principal"]
+                data["principal"] = None
+                data["origin"] = "portable_bundle"
+            if self.grant is not None and data["mission_id"] != self.grant.mission:
+                data["mission_id"] = None
+            return data
+        return {"principal": None, "reported_session": None, "mission_id": None,
+                "claim_type": "verified_fact" if record.verified else "unspecified"}
+
+    def attribute(self, record, memory):
+        mission = memory.source_mission or (self.grant.mission if self.grant else None)
+        self.store.db.execute(
+            "INSERT INTO memory_version_provenance(memory_id, principal, reported_session, mission_id, claim_type) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (record.id, self.principal, memory.source_session, mission,
+             "verified_fact" if memory.verified else memory.claim_type or "unspecified"),
+        )
 
     @staticmethod
     def encode_json(value: dict) -> str:
@@ -96,7 +143,7 @@ class VaultIntelligence:
         if len(payload.encode()) > 1_000_000:
             raise ValueError("Request exceeds the 1 MB write limit")
         request_hash = hashlib.sha256(payload.encode()).hexdigest()
-        key_fields = (self.principal, operation, key_hash)
+        key_fields = (self.receipt_principal, operation, key_hash)
         with self.store.write_transaction():
             previous = self.store.db.execute(
                 """SELECT request_hash, result_json FROM vault_operations
@@ -135,8 +182,12 @@ class VaultIntelligence:
             raise ValueError("expires_at must be a future timestamp with a time zone")
         if self.allowed_scope is not None and memory.verified:
             raise OperationError("forbidden_verification", "Only an owner can mark a fact verified.")
-        data = memory.model_dump(mode="json")
-        assert_clean_structure(data, "memory input")
+        if memory.verified and memory.claim_type:
+            raise ValueError("A verified fact cannot also have an unverified claim type")
+        if memory.source_mission:
+            self.check_mission(memory.source_mission)
+        assert_clean_structure(memory.receipt_payload(), "memory input")
+        data = memory.model_dump(mode="json", exclude={"claim_type", "source_session", "source_mission"})
         return data
 
     def store_one(self, memory: MemoryInput) -> dict:
@@ -158,6 +209,7 @@ class VaultIntelligence:
         if found is not None:
             return {"id": found["id"], "duplicate": True}
         record = self.store.add_memory(**data)
+        self.attribute(record, memory)
         return {"id": record.id, "duplicate": False}
 
     def version_source(self, memory_id: str, scope: str) -> MemoryRecord:
@@ -180,6 +232,7 @@ class VaultIntelligence:
             raise ValueError("A reason is required for a new version")
         data["metadata"] = {**body.metadata, "superseded_reason": reason}
         successor = self.store.add_memory(**data, supersedes_id=inputs[0].id)
+        self.attribute(successor, body)
         for record in inputs:
             self.store.db.execute(
                 """UPDATE memories SET superseded_by = ?, stale = 1, updated_at = CURRENT_TIMESTAMP
@@ -277,6 +330,13 @@ class VaultIntelligence:
         if after not in transitions.get(before, set()):
             raise OperationError("invalid_transition", "This mission status transition is not allowed.")
         state = {**(current.snapshot if current else {}), **changes}
+        if operation == "mission_checkpoint":
+            state["checkpoint_tasks"] = [
+                {"id": row["task_id"], "status": row["status"]} for row in self.store.db.execute(
+                    "SELECT task_id, status FROM mission_tasks WHERE mission_id = ? ORDER BY task_id",
+                    (mission_id,),
+                )
+            ]
         if after == "completed" and (
             not state.get("completion_evidence")
             or any(task.status not in {"completed", "skipped"} for task in self.store.list_tasks(mission_id))
@@ -315,5 +375,6 @@ class VaultIntelligence:
         with self.store.read_transaction():
             self.store.db.execute("SELECT rowid FROM memories_fts LIMIT 1").fetchone()
             self.store.db.execute("SELECT 1 FROM vault_operations LIMIT 1").fetchone()
+            self.store.db.execute("SELECT 1 FROM memory_version_provenance LIMIT 1").fetchone()
             journal = self.store.db.execute("PRAGMA journal_mode").fetchone()[0]
-        return {"ready": True, "sqlite": sqlite3.sqlite_version, "journal_mode": journal, "fts5": True}
+        return {"ready": True, "sqlite": sqlite3.sqlite_version, "journal_mode": journal, "fts5": True, "provenance_schema": True}

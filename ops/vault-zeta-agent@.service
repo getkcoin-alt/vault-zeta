@@ -1,0 +1,28 @@
+[Unit]
+Description=Vault Zeta managed MCP agent %i
+Requires=vault-zeta-mcp-staging.service
+After=network.target vault-zeta-mcp-staging.service
+PartOf=vault-zeta-mcp-staging.service
+[Service]
+User=vault-zeta-mcp-staging
+UMask=0077
+EnvironmentFile=/etc/vault-zeta-agent/%i/listener.env
+Environment=VAULT_ZETA_DB=/var/lib/vault-zeta-phase1-data/vault.db
+Environment=VAULT_ZETA_AGENT_GRANT=/etc/vault-zeta-agent/%i/grant.json
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/vault-zeta-foundation/current/.venv/bin/python -m vault_zeta.mcp_server --transport streamable-http --host 127.0.0.1
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+BindPaths=/var/lib/private/vault-zeta-mcp-staging:/var/lib/vault-zeta-phase1-data
+ReadWritePaths=/var/lib/vault-zeta-phase1-data
+InaccessiblePaths=-/var/lib/private -/etc/vault-zeta-dashboard -/etc/vault-zeta-phase1 -/etc/vault-zeta-oauth -/etc/letsencrypt -/etc/ssh -/var/backups
+Restart=on-failure
+[Install]
+WantedBy=multi-user.target

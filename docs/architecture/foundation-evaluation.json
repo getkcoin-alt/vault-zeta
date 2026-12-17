@@ -1,0 +1,38 @@
+{
+  "fixture": "Four synthetic queries, one mission, two independent HTTP processes, 20 local resume calls",
+  "python": "3.13.13",
+  "sqlite": "3.50.4",
+  "retrieval_mean_precision_among_returned_top3": 1.0,
+  "retrieval_mean_recall_at_3": 1.0,
+  "reconstruction_fields": [
+    12,
+    12
+  ],
+  "task_continuity_checks": [
+    4,
+    4
+  ],
+  "source_attribution": [
+    5,
+    5
+  ],
+  "unauthorized_rejections": [
+    6,
+    6
+  ],
+  "physical_restore_checks": [
+    3,
+    3
+  ],
+  "physical_restore_attempts": 1,
+  "physical_restore_successes": 1,
+  "resume_latency_ms": {
+    "samples": 20,
+    "median": 15.071,
+    "p95_nearest_rank": 17.058
+  },
+  "server_resident_kib_after_20_resumes": 58928,
+  "client_peak_traced_bytes": 393477,
+  "client_cpu_ms_for_20_resumes": 237.37,
+  "restored_db_bytes": 151552
+}
