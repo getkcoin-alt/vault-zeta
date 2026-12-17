@@ -1,6 +1,7 @@
 """Protected resource discovery and token verification for the OAuth MCP endpoint."""
 
 import hashlib
+import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -50,8 +51,17 @@ class OAuthResource:
             raise ValueError("OAuth write resource must use the URL bound to its exact memory scope")
         if write_memory_scope is None and url.path.startswith("/mcp/oauth-write/"):
             raise ValueError("The scoped OAuth write resource requires an explicit memory scope")
-        return cls(issuer, resource, jwt.PyJWK.from_json(public_key.read_text(), algorithm="RS256"),
-                   write_memory_scope)
+        material = json.loads(public_key.read_text(encoding="utf-8"))
+        if (not isinstance(material, dict) or material.get("kty") != "RSA"
+                or material.get("alg", "RS256") != "RS256" or material.get("use", "sig") != "sig"
+                or any(key in material for key in ("d", "p", "q", "dp", "dq", "qi", "oth"))
+                or not all(isinstance(material.get(key), str) and material[key] for key in ("n", "e"))):
+            raise ValueError("OAuth requires an RSA public signature verification key")
+        try:
+            key = jwt.PyJWK.from_dict(material, algorithm="RS256")
+        except (jwt.PyJWTError, ValueError, OverflowError):
+            raise ValueError("Invalid OAuth public verification key") from None
+        return cls(issuer, resource, key, write_memory_scope)
 
     @property
     def required_scopes(self) -> list[str]:

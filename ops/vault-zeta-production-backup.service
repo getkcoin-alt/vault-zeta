@@ -1,0 +1,18 @@
+[Unit]
+Description=Verified local SQLite backup of Vault Zeta production
+After=vault-zeta-mcp-staging.service vault-zeta-oauth-issuer.service
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/bin/python3 /usr/local/libexec/vault-zeta/backup-production.py
+TimeoutStartSec=5min
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ReadWritePaths=/var/backups/vault-zeta-production/daily

@@ -26,8 +26,13 @@ def server_command(transport):
 
 
 @contextmanager
-def running_server(tmp_path, transport, token, *args):
-    env = {**os.environ, "VAULT_ZETA_DB": str(tmp_path / "vault.db"), "VAULT_ZETA_HTTP_TOKEN": token}
+def running_server(tmp_path, transport, token, *args, with_pid=False):
+    env = {**os.environ, "VAULT_ZETA_DB": str(tmp_path / "vault.db")}
+    env.pop("VAULT_ZETA_AGENT_GRANT", None)
+    if token is None:
+        env.pop("VAULT_ZETA_HTTP_TOKEN", None)
+    else:
+        env["VAULT_ZETA_HTTP_TOKEN"] = token
     log_path = tmp_path / "server.log"
     with (
         log_path.open("wb") as log,
@@ -43,7 +48,7 @@ def running_server(tmp_path, transport, token, *args):
             while time.monotonic() < deadline and process.poll() is None:
                 running = re.search(rb"Uvicorn running on http://127\.0\.0\.1:(\d+)", log_path.read_bytes())
                 if running:
-                    yield int(running[1])
+                    yield (int(running[1]), process.pid) if with_pid else int(running[1])
                     return
                 time.sleep(0.05)
             pytest.fail(f"MCP server did not start:\n{log_path.read_text()}")

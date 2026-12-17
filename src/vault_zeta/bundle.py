@@ -28,7 +28,7 @@ from .models import EventRecord, MissionSnapshot
 from .redact import assert_clean, assert_clean_structure
 from .store import RevisionConflict
 
-PROTOCOL_VERSION = "1.3.0"
+PROTOCOL_VERSION = "1.4.0"
 
 
 def utc_now_iso() -> str:
@@ -90,6 +90,16 @@ def _export_bundle(store, output_dir: str | Path, *, vault_id: str) -> Path:
         if m.metadata:
             assert_clean_structure(m.metadata, f"memory {m.id} metadata")
 
+    provenance = {}
+    if store.db.execute("SELECT 1 FROM sqlite_schema WHERE name='memory_version_provenance'").fetchone():
+        for row in store.db.execute(
+            "SELECT memory_id, principal, reported_session, mission_id, claim_type FROM memory_version_provenance"
+        ):
+            fields = dict(row)
+            memory_id = fields.pop("memory_id")
+            assert_clean_structure(fields, "memory provenance")
+            provenance[memory_id] = fields
+
     with (out / "memories.jsonl").open("w", encoding="utf-8") as f:
         for m in memories:
             d = {
@@ -115,6 +125,8 @@ def _export_bundle(store, output_dir: str | Path, *, vault_id: str) -> Path:
                 "fact_key": m.fact_key,
                 "verified": m.verified,
             }
+            if m.id in provenance:
+                d["reported_provenance"] = provenance[m.id]
             f.write(json.dumps(d, ensure_ascii=False) + "\n")
 
     # 2. Entities & Relationships (if any)
@@ -394,6 +406,20 @@ def _import_bundle(store, input_dir: str | Path) -> dict[str, int]:
                     fact_key=d.get("fact_key"),
                     verified=bool(d.get("verified", False)),
                 )
+                origin = d.get("reported_provenance", {})
+                keys = {"principal", "reported_session", "mission_id", "claim_type"}
+                if not isinstance(origin, dict) or origin.keys() - keys or any(
+                    v is not None and (not isinstance(v, str) or len(v) > 256) for v in origin.values()
+                ):
+                    raise MalformedBundle("Invalid reported memory provenance")
+                assert_clean_structure(origin, "reported memory provenance")
+                store.db.execute(
+                    "INSERT INTO memory_version_provenance"
+                    "(memory_id, principal, reported_session, mission_id, claim_type, imported) "
+                    "VALUES (?, ?, ?, ?, ?, 1)",
+                    (added.id, origin.get("principal"), origin.get("reported_session"), origin.get("mission_id"),
+                     origin.get("claim_type", "verified_fact" if added.verified else "unspecified")),
+                )
                 if s_id or s_by:
                     deferred_lineage.append((added.id, s_id, s_by))
                 if mem_id:
@@ -569,12 +595,16 @@ def _import_bundle(store, input_dir: str | Path) -> dict[str, int]:
                 if not line:
                     continue
                 d = json.loads(line)
+                # Older bundles may encode an integer as text. Never truncate a fractional revision.
+                revision = d.get("revision", 1)
+                if isinstance(revision, str):
+                    revision = int(revision)
                 try:
                     store.save_mission(
                         mission_id=d["mission_id"],
                         status=d["status"],
                         snapshot=d["snapshot"],
-                        forced_revision=int(d.get("revision", 1)),
+                        forced_revision=revision,
                         updated_at=d.get("updated_at"),
                         reject_secrets=True,
                         only_if_newer=True,

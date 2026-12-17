@@ -535,6 +535,51 @@
               "additionalProperties": true,
               "title": "Metadata",
               "type": "object"
+            },
+            "claim_type": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "user_claim",
+                    "inference",
+                    "hypothesis"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Claim Type"
+            },
+            "source_session": {
+              "anyOf": [
+                {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Source Session"
+            },
+            "source_mission": {
+              "anyOf": [
+                {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Source Mission"
             }
           },
           "required": [
@@ -738,6 +783,51 @@
               "additionalProperties": true,
               "title": "Metadata",
               "type": "object"
+            },
+            "claim_type": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "user_claim",
+                    "inference",
+                    "hypothesis"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Claim Type"
+            },
+            "source_session": {
+              "anyOf": [
+                {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Source Session"
+            },
+            "source_mission": {
+              "anyOf": [
+                {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Source Mission"
             }
           },
           "required": [
@@ -1400,6 +1490,51 @@
               "additionalProperties": true,
               "title": "Metadata",
               "type": "object"
+            },
+            "claim_type": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "user_claim",
+                    "inference",
+                    "hypothesis"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Claim Type"
+            },
+            "source_session": {
+              "anyOf": [
+                {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Source Session"
+            },
+            "source_mission": {
+              "anyOf": [
+                {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Source Mission"
             }
           },
           "required": [
@@ -1611,6 +1746,51 @@
               "additionalProperties": true,
               "title": "Metadata",
               "type": "object"
+            },
+            "claim_type": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "user_claim",
+                    "inference",
+                    "hypothesis"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Claim Type"
+            },
+            "source_session": {
+              "anyOf": [
+                {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Source Session"
+            },
+            "source_mission": {
+              "anyOf": [
+                {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Source Mission"
             }
           },
           "required": [
@@ -1778,6 +1958,51 @@
               "additionalProperties": true,
               "title": "Metadata",
               "type": "object"
+            },
+            "claim_type": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "user_claim",
+                    "inference",
+                    "hypothesis"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Claim Type"
+            },
+            "source_session": {
+              "anyOf": [
+                {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Source Session"
+            },
+            "source_mission": {
+              "anyOf": [
+                {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Source Mission"
             }
           },
           "required": [
@@ -1816,6 +2041,75 @@
     "name": "mission_checkpoint",
     "description": "Record progress and decisions in a durable revisioned checkpoint.",
     "inputSchema": {
+      "$defs": {
+        "CheckpointContext": {
+          "additionalProperties": false,
+          "properties": {
+            "verified_memory_ids": {
+              "items": {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              "maxItems": 40,
+              "title": "Verified Memory Ids",
+              "type": "array"
+            },
+            "rationale": {
+              "items": {
+                "maxLength": 2000,
+                "minLength": 1,
+                "type": "string"
+              },
+              "maxItems": 40,
+              "title": "Rationale",
+              "type": "array"
+            },
+            "constraints": {
+              "items": {
+                "maxLength": 2000,
+                "minLength": 1,
+                "type": "string"
+              },
+              "maxItems": 40,
+              "title": "Constraints",
+              "type": "array"
+            },
+            "known_errors": {
+              "items": {
+                "maxLength": 2000,
+                "minLength": 1,
+                "type": "string"
+              },
+              "maxItems": 40,
+              "title": "Known Errors",
+              "type": "array"
+            },
+            "next_actions": {
+              "items": {
+                "maxLength": 2000,
+                "minLength": 1,
+                "type": "string"
+              },
+              "maxItems": 40,
+              "title": "Next Actions",
+              "type": "array"
+            },
+            "source_refs": {
+              "items": {
+                "maxLength": 2000,
+                "minLength": 1,
+                "type": "string"
+              },
+              "maxItems": 40,
+              "title": "Source Refs",
+              "type": "array"
+            }
+          },
+          "title": "CheckpointContext",
+          "type": "object"
+        }
+      },
       "properties": {
         "mission_id": {
           "maxLength": 200,
@@ -1846,6 +2140,17 @@
           "maxItems": 100,
           "title": "Decisions",
           "type": "array"
+        },
+        "handoff": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CheckpointContext"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [
@@ -2016,7 +2321,7 @@
   },
   {
     "name": "mission_resume",
-    "description": "Read the latest checkpoint and task resumption plan without resetting running tasks.",
+    "description": "Read an authorized checkpoint and current verified sources without resetting running tasks.",
     "inputSchema": {
       "properties": {
         "mission_id": {
@@ -2046,7 +2351,7 @@
   },
   {
     "name": "mission_resumption_plan",
-    "description": "Build an authoritative resumption plan for a mission after process restart or crash.\n\n        Identifies completed tasks, ready tasks whose dependencies are met, blocked tasks,\n        and automatically recovers interrupted running tasks back to pending.\n        ",
+    "description": "Build an authoritative resumption plan for a mission after process restart or crash.\n\nIdentifies completed tasks, ready tasks whose dependencies are met, blocked tasks,\nand automatically recovers interrupted running tasks back to pending.",
     "inputSchema": {
       "properties": {
         "mission_id": {
@@ -2203,7 +2508,7 @@
   },
   {
     "name": "task_create",
-    "description": "Create a task node in a mission's directed acyclic task graph (DAG).\n\n        Dependencies are validated against cycles. Initial status is automatically\n        determined based on whether preconditions are satisfied.\n        ",
+    "description": "Create a task node in a mission's directed acyclic task graph (DAG).\n\nDependencies are validated against cycles. Initial status is automatically\ndetermined based on whether preconditions are satisfied.",
     "inputSchema": {
       "properties": {
         "mission_id": {
@@ -2318,7 +2623,7 @@
   },
   {
     "name": "task_update",
-    "description": "Update a task's execution status (pending, running, completed, failed, skipped).\n\n        Marking a task 'completed' automatically cascades to unblock dependent tasks.\n        ",
+    "description": "Update a task's execution status (pending, running, completed, failed, skipped).\n\nMarking a task 'completed' automatically cascades to unblock dependent tasks.",
     "inputSchema": {
       "properties": {
         "mission_id": {
@@ -2403,7 +2708,7 @@
   },
   {
     "name": "vault_health",
-    "description": "Check that SQLite, the write receipt schema, and the FTS5 index are readable.",
+    "description": "Probe memory search, mission continuity, write receipts and provenance without scanning vault contents.",
     "inputSchema": {
       "properties": {},
       "title": "vault_healthArguments",
