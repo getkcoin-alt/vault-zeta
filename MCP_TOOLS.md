@@ -1,6 +1,6 @@
 # MCP tool contracts
 
-The [generated MCP schemas](docs/mcp-tool-schemas.json) are the exact owner `tools/list` schemas for the locked SDK. Other profiles filter the catalog. `vault_capabilities` lists tools on the current owner or scope-bound endpoint. Existing OAuth reader clients discover their ten permitted tools via `tools/list`. Regenerate the snapshot with `uv run --frozen --extra mcp python examples/export_mcp_schemas.py > docs/mcp-tool-schemas.json`.
+The [generated MCP schemas](docs/mcp-tool-schemas.json) are the owner `tools/list` schemas for the locked SDK, with tool description indentation and trailing blank lines normalized across Python versions. Other profiles filter the catalog. `vault_capabilities` lists tools on the current owner or scope-bound endpoint. Existing OAuth reader clients discover their ten permitted tools via `tools/list`. Regenerate the snapshot with `uv run --frozen --extra mcp python examples/export_mcp_schemas.py > docs/mcp-tool-schemas.json`.
 
 | Tool | Result |
 | --- | --- |

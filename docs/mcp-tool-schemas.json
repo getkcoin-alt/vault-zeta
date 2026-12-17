@@ -2351,7 +2351,7 @@
   },
   {
     "name": "mission_resumption_plan",
-    "description": "Build an authoritative resumption plan for a mission after process restart or crash.\n\nIdentifies completed tasks, ready tasks whose dependencies are met, blocked tasks,\nand automatically recovers interrupted running tasks back to pending.\n",
+    "description": "Build an authoritative resumption plan for a mission after process restart or crash.\n\nIdentifies completed tasks, ready tasks whose dependencies are met, blocked tasks,\nand automatically recovers interrupted running tasks back to pending.",
     "inputSchema": {
       "properties": {
         "mission_id": {
@@ -2508,7 +2508,7 @@
   },
   {
     "name": "task_create",
-    "description": "Create a task node in a mission's directed acyclic task graph (DAG).\n\nDependencies are validated against cycles. Initial status is automatically\ndetermined based on whether preconditions are satisfied.\n",
+    "description": "Create a task node in a mission's directed acyclic task graph (DAG).\n\nDependencies are validated against cycles. Initial status is automatically\ndetermined based on whether preconditions are satisfied.",
     "inputSchema": {
       "properties": {
         "mission_id": {
@@ -2623,7 +2623,7 @@
   },
   {
     "name": "task_update",
-    "description": "Update a task's execution status (pending, running, completed, failed, skipped).\n\nMarking a task 'completed' automatically cascades to unblock dependent tasks.\n",
+    "description": "Update a task's execution status (pending, running, completed, failed, skipped).\n\nMarking a task 'completed' automatically cascades to unblock dependent tasks.",
     "inputSchema": {
       "properties": {
         "mission_id": {
