@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 import sqlite3
 from dataclasses import asdict
 from functools import wraps
@@ -17,7 +16,6 @@ from .intelligence import MemoryInput, OperationError, VaultIntelligence
 from .redact import SecretInVault, assert_clean_structure
 from .store import RevisionConflict
 
-LOG = logging.getLogger(__name__)
 SCOPED_TOOLS = frozenset(
     {
         "memory_search",
@@ -57,6 +55,13 @@ class CheckpointContext(BaseModel):
     source_refs: HandoffList = Field(default_factory=list)
 
 
+def storage_error(exc: sqlite3.DatabaseError) -> tuple[str, str]:
+    code = (getattr(exc, "sqlite_errorcode", 0) or 0) & 0xFF
+    if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+        return "busy", "Retry later. For an idempotent write, reuse its request_id."
+    return "storage_error", "The vault could not complete the request."
+
+
 def handle_errors(function, principal=None):
     @wraps(function)
     def wrapped(*args, **kwargs):
@@ -75,18 +80,15 @@ def handle_errors(function, principal=None):
             code, message = "not_found", "No matching record is accessible."
         except ValueError as exc:
             code, message = "invalid_input", str(exc)
-        except sqlite3.OperationalError as exc:
-            if (getattr(exc, "sqlite_errorcode", 0) & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
-                code, message = "busy", "Retry using the same request_id."
-            else:
-                code, message = "storage_error", "The vault could not complete the request."
-        except sqlite3.DatabaseError:
-            code, message = "storage_error", "The vault could not complete the request."
+        except sqlite3.DatabaseError as exc:
+            code, message = storage_error(exc)
         except Exception:
-            LOG.error("Vault operation %s failed", function.__name__)
             code, message = "internal_error", "The vault could not complete the request."
         audit("tool_rejected", principal=principal, tool=function.__name__, reason=code)
-        return {"ok": False, "error": code, "message": message}
+        failure = {"ok": False, "error": code, "message": message}
+        if function.__name__ == "vault_health":
+            failure["ready"] = False
+        return failure
 
     return wrapped
 
@@ -353,5 +355,5 @@ def register_intelligence_tools(server, api: VaultIntelligence):
 
     @tool(read=True)
     def vault_health() -> dict[str, Any]:
-        """Check that SQLite, the write receipt schema, and the FTS5 index are readable."""
+        """Probe memory search, mission continuity, write receipts and provenance without scanning vault contents."""
         return api.health()

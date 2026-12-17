@@ -26,6 +26,7 @@ vault_zeta = ["dashboard.css", "connect.js", "migrations/*.sql"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"
 pythonpath = ["src"]
 
 [tool.ruff]

@@ -2708,7 +2708,7 @@
   },
   {
     "name": "vault_health",
-    "description": "Check that SQLite, the write receipt schema, and the FTS5 index are readable.",
+    "description": "Probe memory search, mission continuity, write receipts and provenance without scanning vault contents.",
     "inputSchema": {
       "properties": {},
       "title": "vault_healthArguments",

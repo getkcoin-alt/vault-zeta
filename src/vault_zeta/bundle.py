@@ -595,12 +595,16 @@ def _import_bundle(store, input_dir: str | Path) -> dict[str, int]:
                 if not line:
                     continue
                 d = json.loads(line)
+                # Older bundles may encode an integer as text. Never truncate a fractional revision.
+                revision = d.get("revision", 1)
+                if isinstance(revision, str):
+                    revision = int(revision)
                 try:
                     store.save_mission(
                         mission_id=d["mission_id"],
                         status=d["status"],
                         snapshot=d["snapshot"],
-                        forced_revision=int(d.get("revision", 1)),
+                        forced_revision=revision,
                         updated_at=d.get("updated_at"),
                         reject_secrets=True,
                         only_if_newer=True,

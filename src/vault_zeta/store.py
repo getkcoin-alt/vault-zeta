@@ -1257,13 +1257,17 @@ class VaultZetaStore:
         status = status.strip()
         if not mission_id or not status:
             raise ValueError("mission_id and status must not be empty")
+        if not isinstance(snapshot, dict):
+            raise ValueError("A mission snapshot must be a JSON object")
+        if forced_revision is not None and (type(forced_revision) is not int or forced_revision < 1):
+            raise ValueError("A restored revision must be a positive integer")
         if only_if_newer and forced_revision is None:
             raise ValueError("only_if_newer requires a forced_revision")
 
         if reject_secrets and snapshot:
             assert_clean_structure(snapshot, f"mission snapshot ({mission_id})")
 
-        snapshot_json = json.dumps(snapshot, sort_keys=True, separators=(",", ":"))
+        snapshot_json = json.dumps(snapshot, sort_keys=True, separators=(",", ":"), allow_nan=False)
         with self.write_transaction():
             existing = self.db.execute(
                 "SELECT revision FROM mission_snapshots WHERE mission_id = ?",
@@ -1317,11 +1321,18 @@ class VaultZetaStore:
             ).fetchone()
         if row is None:
             return None
+        try:
+            snapshot = json.loads(row["snapshot_json"])
+        except (ValueError, TypeError, RecursionError):
+            raise sqlite3.DataError("Unreadable mission snapshot") from None
+        revision = row["revision"]
+        if not isinstance(snapshot, dict) or not isinstance(revision, int) or revision < 1:
+            raise sqlite3.DataError("Invalid mission snapshot or revision")
         return MissionSnapshot(
             mission_id=row["mission_id"],
             status=row["status"],
-            snapshot=json.loads(row["snapshot_json"]),
-            revision=int(row["revision"]),
+            snapshot=snapshot,
+            revision=revision,
             updated_at=row["updated_at"],
         )
 

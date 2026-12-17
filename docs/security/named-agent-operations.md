@@ -43,4 +43,20 @@ These are separate lifecycle operations. Revocation replaces the policy on disk 
 
 Remove only the new proxy location, validate and reload Nginx, then stop and disable the affected named instance. For an upgraded instance, restore its prior release pointer, configuration and still-authorized credential. The original services can read the original tables with the additive provenance table present. Keep it for forward recovery. Rolling back application code does not require dropping a table or replacing the live vault. Restore a database only under a separately approved recovery operation that accounts for writes since the snapshot.
 
-The versioned backing procedure in [ops/backup-production.py](../../ops/backup-production.py) matches the inspected host script. Its timer, unit and two database paths match the audited deployment. Create the configured private backup root before installing on a fresh host. The backup performs its own disposable restore before publishing. Off-host copies and replacement-host verification require an owner-controlled destination. No policy, password, private key or bearer is shipped in this repository.
+## Verify a copied backup
+
+The [backup script](../../ops/backup-production.py) uses the existing systemd timer, unit and database paths. The scheduled invocation takes no arguments. It takes online backups of the vault and OAuth issuer in sequence, checks disposable restores, then publishes the pair with a SHA-256 manifest in one directory rename. Each database has its own snapshot time. The service needs its configured private backup root and at least 2 GiB of free space.
+
+On the receiving host, point the verifier at the directory containing `vault.db`, `issuer.db` and `SHA256SUMS`. Use Python 3.11 or newer with SQLite FTS5 and a private temporary directory with room for the copies and restores.
+
+```sh
+python3 ops/backup-production.py --verify /path/to/copied-snapshot
+```
+
+The verifier reads only the supplied snapshot and works on temporary copies. It rejects missing or duplicate manifest entries, symbolic links to database files, checksum mismatches and nonempty WAL or rollback journals. It compares SQL dumps after restoration, checks SQLite integrity and foreign keys, checks the vault and issuer schemas, decodes stored JSON objects and validates checkpoint revisions. It also compares the restored FTS5 index with memory IDs, text and scopes.
+
+Success returns exit code 0 and a JSON event with `ok: true`. A verification failure returns exit code 1 and a JSON reason on stderr. Keep the last verified snapshot and investigate any failure before recovery. The manifest detects accidental changes. Protect the archive and manifest together using authenticated storage or transport. Back up signing keys, policies and service configuration separately and reconcile revocations before bringing recovered credentials online.
+
+## Listener startup
+
+Set `VAULT_ZETA_DB` to a file path. HTTP listeners require a nonblank host and one authentication profile. Remove `VAULT_ZETA_HTTP_TOKEN` from an OAuth or named-grant listener. Supply the OAuth resource with its issuer's RSA public verification JWK for RS256. Keep the private key with the issuer. The CLI exits with status 2 on configuration errors and status 1 with a `startup_failed` event when database initialization fails. Use the [readiness response](../../MCP_TOOLS.md#readiness-and-errors) to check a running listener.

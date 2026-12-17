@@ -184,6 +184,9 @@ class VaultIntelligence:
             raise OperationError("forbidden_verification", "Only an owner can mark a fact verified.")
         if memory.verified and memory.claim_type:
             raise ValueError("A verified fact cannot also have an unverified claim type")
+        for field in (memory.source_session, memory.source_mission):
+            if field is not None and not field.strip():
+                raise ValueError("Source session and mission IDs must contain a non-whitespace character")
         if memory.source_mission:
             self.check_mission(memory.source_mission)
         assert_clean_structure(memory.receipt_payload(), "memory input")
@@ -373,8 +376,25 @@ class VaultIntelligence:
 
     def health(self) -> dict:
         with self.store.read_transaction():
-            self.store.db.execute("SELECT rowid FROM memories_fts LIMIT 1").fetchone()
-            self.store.db.execute("SELECT 1 FROM vault_operations LIMIT 1").fetchone()
-            self.store.db.execute("SELECT 1 FROM memory_version_provenance LIMIT 1").fetchone()
-            journal = self.store.db.execute("PRAGMA journal_mode").fetchone()[0]
-        return {"ready": True, "sqlite": sqlite3.sqlite_version, "journal_mode": journal, "fts5": True, "provenance_schema": True}
+            db = self.store.db
+            db.execute(
+                "SELECT memory_id, content, scope FROM memories_fts "
+                "WHERE memories_fts MATCH 'vaultzetareadiness' LIMIT 1"
+            ).fetchone()
+            # Preparing these queries catches missing columns even on a new, empty vault.
+            for probe in (
+                "SELECT id, content, scope, verified, lifecycle FROM memories LIMIT 0",
+                "SELECT mission_id, status, revision, snapshot_json, updated_at FROM mission_snapshots LIMIT 0",
+                "SELECT mission_id, task_id, status, payload_json, result_json FROM mission_tasks LIMIT 0",
+                "SELECT mission_id, task_id, depends_on_task_id FROM mission_task_deps LIMIT 0",
+                "SELECT mission_id, seq, payload_json FROM mission_events LIMIT 0",
+                "SELECT principal, operation, request_key, request_hash, result_json FROM vault_operations LIMIT 0",
+                "SELECT memory_id, principal, claim_type, imported, reported_session, mission_id "
+                "FROM memory_version_provenance LIMIT 0",
+            ):
+                db.execute(probe)
+            journal = db.execute("PRAGMA journal_mode").fetchone()[0]
+        return {
+            "ready": True, "sqlite": sqlite3.sqlite_version, "journal_mode": journal,
+            "fts5": True, "provenance_schema": True, "mission_schema": True,
+        }
