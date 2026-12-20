@@ -109,6 +109,7 @@ const provider = new Provider(issuer, {
     long: { httpOnly: true, sameSite: 'lax', secure: true },
   },
   pkce: { required: () => true },
+  rotateRefreshToken: true,
   ttl: { AccessToken: 600, AuthorizationCode: 120, Interaction: 300, Session: 1800,
     Grant: 30 * 86400, RefreshToken: 30 * 86400 },
   clientAuthMethods: ['none', 'private_key_jwt'],
@@ -157,6 +158,20 @@ const provider = new Provider(issuer, {
 });
 provider.proxy = true;
 
+// Record successful exchanges without logging tokens, assertions or request URLs.
+provider.on('grant.success', ctx => {
+  const id = ctx.oidc.client.clientId;
+  if (!clientRedirects.has(id)) return;
+  console.info(JSON.stringify({
+    event: 'oauth_exchange',
+    client: new URL(id).hostname,
+    flow: ctx.oidc.params.grant_type === 'refresh_token' ? 'refresh' : 'code',
+    renewable: Boolean(ctx.body?.refresh_token),
+    access_seconds: ctx.body?.expires_in,
+    access: ctx.body?.scope?.split(' ').includes(writeScope) ? 'scoped_writer' : 'reader',
+  }));
+});
+
 // Use the dedicated resource to determine the maximum scope. A read request cannot
 // request or receive the writer's scope. A writer request gets its own consent.
 provider.use(async (ctx, next) => {
@@ -166,7 +181,20 @@ provider.use(async (ctx, next) => {
     if (typeof target === 'string' && resources.has(target)
         && (requested === undefined || typeof requested === 'string')) {
       const requestedScopes = (requested || '').split(' ').filter(value => value && value !== writeScope);
-      ctx.query = { ...ctx.query, scope: [...new Set([...requestedScopes, ...resources.get(target)])].join(' ') };
+      const scopes = new Set([...requestedScopes, ...resources.get(target)]);
+      const query = { ...ctx.query };
+      // Some MCP clients omit offline_access. Obtain explicit owner consent
+      // for a renewable connection, preserving silent requests and other prompts.
+      if (clientRedirects.has(query.client_id) && query.response_type === 'code'
+          && (query.prompt === undefined || typeof query.prompt === 'string')) {
+        const prompts = new Set((query.prompt || '').split(' ').filter(Boolean));
+        if (!prompts.has('none')) {
+          prompts.add('consent');
+          scopes.add('offline_access');
+          query.prompt = [...prompts].join(' ');
+        }
+      }
+      ctx.query = { ...query, scope: [...scopes].join(' ') };
     }
   }
   await next();
@@ -224,7 +252,10 @@ required autofocus></label> <button>Sign in</button></form>`, 200, callback);
         ? `Allow this app to read, create, and version live memories in the ${writeMemoryScope} scope.`
         : 'Allow this app to read memories and mission context from this Vault Zeta server.';
       const actionLabel = writer ? 'Allow scoped read and write access' : 'Allow read access';
-      return page(res, `Connect ${clientName}`, `<p>${description}</p>
+      const renewal = params.scope?.split(' ').includes('offline_access')
+        ? '<p>This app can automatically renew the same access for up to 30 days, even when you are signed out. You can disconnect it in the app.</p>'
+        : '';
+      return page(res, `Connect ${clientName}`, `<p>${description}</p>${renewal}
         <form method="post"><button name="action" value="allow">${actionLabel}</button>
         <button name="action" value="deny">Cancel</button></form>`, 200, callback);
     }
