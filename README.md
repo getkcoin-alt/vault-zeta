@@ -63,6 +63,10 @@ Scrappy Forge can be one of the systems that *uses* continuity. CANOPY can event
 
 That separation matters to me.
 
+### Canonical Scrappy identity
+
+The [Scrappy identity record](docs/memories/SCRAPPY-IDENTITY-001.md) defines the project persona, stable entity and operating principles. Its [registration payload](docs/memories/SCRAPPY-IDENTITY-001.registration.json) and [owner registration and recall runbook](docs/memories/SCRAPPY-IDENTITY-001.runbook.md) define a versioned path to authorized MCP retrieval in the `scrappy/identity` scope. The Git record is not evidence that live storage or cross-model integration has been completed. Memory remains context, not permission.
+
 ## Quick start
 
 Requires Python 3.11+.
