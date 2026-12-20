@@ -13,7 +13,8 @@ dependencies = []
 
 [project.optional-dependencies]
 mcp = ["mcp>=1.0", "pyjwt[crypto]>=2.10,<3"]
-dev = ["pytest>=8,<10", "pytest-asyncio>=0.24", "ruff>=0.12,<1", "mcp>=1.0", "pyjwt[crypto]>=2.10,<3"]
+# The contract test compares the generated tool catalog with the SDK pinned in uv.lock.
+dev = ["pytest>=8,<10", "pytest-asyncio>=0.24", "ruff>=0.12,<1", "mcp==2.3.0", "pyjwt[crypto]>=2.10,<3"]
 
 [project.scripts]
 vault-zeta-mcp = "vault_zeta.mcp_server:main"
