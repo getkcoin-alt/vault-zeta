@@ -32,6 +32,30 @@ To test a separately approved, scope-bound writer, configure a **second** custom
 
 The existing `/mcp/oauth` endpoint only accepts the read flow. Using a prompt cannot install a connector, complete owner consent, or change what a grant authorizes. Client setup references are [OpenAI's plugin testing guide](https://developers.openai.com/plugins/deploy/connect-chatgpt) and [Claude's remote connector guide](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp).
 
+### Automatic renewal
+
+ChatGPT and Claude can renew an approved connection in the background.
+The issuer requests explicit consent for offline access during interactive
+authorization. It leaves silent requests silent. Each access token lasts
+10 minutes. The owner grant lasts up to 30 days. The provider rotates the
+refresh token on each exchange. The app must retain the replacement.
+Renewal preserves the approved resource and permissions. Writer consent
+remains separate. A legacy connection without a refresh token needs a fresh
+owner approval once. Revocation or grant expiry also requires authorization.
+
+For production acceptance, run a read-only exact lookup with each native
+client. Record the memory UUID, source fingerprint and UTC time. Wait more
+than 600 seconds, repeat in fresh conversations and compare the results.
+Check the issuer's structured `oauth_exchange` events for the same client
+and access type. Require a refresh with no intervening code exchange or
+sign-in. Never log token values, assertions or callback URLs.
+
+This issuer-only release requires no schema migration. Preserve the issuer
+database, keys, URL and client settings. To roll back, return the issuer
+service to its previous executable path, reload systemd and restart only the
+issuer. Recheck discovery and authenticated reads. Previously issued access
+tokens remain valid to their original expiry.
+
 ## Connect Codex
 
 For a local sandbox, run this in the checked-out project with an absolute repository path substituted.

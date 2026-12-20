@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { createHash, generateKeyPairSync, randomBytes, verify } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomBytes, sign, verify } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { request } from 'node:http';
 import { createServer } from 'node:net';
@@ -15,7 +15,7 @@ const issuer = 'https://vault.example.test';
 const reader = issuer + '/mcp/oauth';
 const vaultScope = 'staging/issuer-test';
 const writer = issuer + '/mcp/oauth-write/' + createHash('sha256').update(vaultScope).digest('hex');
-const client = {
+const claude = {
   client_id: 'https://claude.ai/oauth/mcp-oauth-client-metadata',
   client_name: 'Claude test fixture',
   redirect_uris: ['https://claude.ai/api/mcp/auth_callback'],
@@ -60,7 +60,33 @@ function localRequest(port, jar, path, form) {
   });
 }
 
-async function verifyIssuer(t, scopedWriterEnabled) {
+async function verifyIssuer(t, scopedWriterEnabled, useSignedClient = false) {
+  const clientKeys = useSignedClient && generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const client = useSignedClient ? {
+    ...claude, client_id: 'https://chatgpt.com/oauth/client.json', client_name: 'ChatGPT test fixture',
+    redirect_uris: ['https://chatgpt.com/connector_platform_oauth_redirect'],
+    token_endpoint_auth_method: 'private_key_jwt', token_endpoint_auth_signing_alg: 'RS256',
+    jwks_uri: 'https://chatgpt.com/oauth/jwks.json',
+  } : claude;
+  const documents = { [client.client_id]: client };
+  if (useSignedClient) {
+    documents[client.jwks_uri] = { keys: [
+      { ...clientKeys.publicKey.export({ format: 'jwk' }), kid: 'client', alg: 'RS256', use: 'sig' },
+    ] };
+  }
+
+  function clientAuth() {
+    const client_id = client.client_id;
+    if (!useSignedClient) return { client_id };
+    const encode = value => Buffer.from(JSON.stringify(value)).toString('base64url');
+    const claims = { iss: client_id, sub: client_id, aud: issuer,
+      jti: randomBytes(16).toString('hex'), exp: Math.floor(Date.now() / 1000) + 60 };
+    const data = encode({ alg: 'RS256', kid: 'client' }) + '.' + encode(claims);
+    const sig = sign('RSA-SHA256', Buffer.from(data), clientKeys.privateKey);
+    return { client_id, client_assertion_type: 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer',
+      client_assertion: data + '.' + sig.toString('base64url') };
+  }
+
   const dir = await mkdtemp(join(tmpdir(), 'vault-zeta-issuer-'));
   const password = randomBytes(24).toString('hex');
   const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -70,11 +96,12 @@ async function verifyIssuer(t, scopedWriterEnabled) {
     writeFile(join(dir, 'owner-password'), password, { mode: 0o600 }),
     writeFile(join(dir, 'cookie-key'), randomBytes(32).toString('hex'), { mode: 0o600 }),
     writeFile(join(dir, 'signing-key'), JSON.stringify(jwk), { mode: 0o600 }),
-    // Stub only the remote metadata document. All issuer, browser-form, and token
+    // Stub only remote client metadata and public keys. All issuer, browser-form, and token
     // exchanges below use the actual Node HTTP server and oidc-provider.
     writeFile(fetchHook, `globalThis.fetch = async (url) => {
-      if (String(url) !== ${JSON.stringify(client.client_id)}) throw Error('Unexpected outbound URL');
-      return new Response(${JSON.stringify(JSON.stringify(client))}, {
+      const documents = ${JSON.stringify(documents)};
+      if (!Object.hasOwn(documents, String(url))) throw Error('Unexpected outbound URL');
+      return new Response(JSON.stringify(documents[String(url)]), {
         headers: {'Content-Type': 'application/json'}
       });
     };`),
@@ -92,8 +119,10 @@ async function verifyIssuer(t, scopedWriterEnabled) {
   if (scopedWriterEnabled) env.VAULT_ZETA_OAUTH_WRITE_MEMORY_SCOPE = vaultScope;
   const child = spawn(process.execPath, ['--import', fetchHook, fileURLToPath(serverPath)], {
     env,
-    stdio: ['ignore', 'ignore', 'pipe'],
+    stdio: ['ignore', 'pipe', 'pipe'],
   });
+  let stdout = '';
+  child.stdout.on('data', value => { stdout += value; });
   let stderr = '';
   child.stderr.on('data', value => { stderr += value; });
   t.after(async () => {
@@ -125,6 +154,17 @@ async function verifyIssuer(t, scopedWriterEnabled) {
       resource, scope, state, code_challenge_method: 'S256',
       code_challenge: createHash('sha256').update(verifier).digest('base64url'),
     });
+    if (resource === reader) {
+      const silent = await localRequest(port, new Map(), '/oauth/authorize?' + query + '&prompt=none');
+      const target = new URL(silent.location, issuer);
+      assert.equal(target.origin + target.pathname, client.redirect_uris[0]);
+      assert.equal(target.searchParams.get('error'), 'login_required');
+      assert.ok(!target.searchParams.has('code'));
+    }
+    if (!useSignedClient) {
+      query.set('prompt', 'consent');
+      query.set('scope', scope + ' offline_access');
+    }
     let result = await localRequest(port, jar, '/oauth/authorize?' + query);
     if (resource === writer && !scopedWriterEnabled) {
       const target = result.location ? new URL(result.location, issuer) : null;
@@ -149,6 +189,7 @@ async function verifyIssuer(t, scopedWriterEnabled) {
           result = await localRequest(port, jar, target.pathname, { password });
         } else {
           sawConsent = true;
+          assert.ok(result.body.includes('automatically renew the same access for up to 30 days'));
           const expected = resource === writer ? 'Allow scoped read and write access' : 'Allow read access';
           assert.ok(result.body.includes(expected), result.body);
           if (resource === writer) assert.ok(result.body.includes(vaultScope));
@@ -166,15 +207,59 @@ async function verifyIssuer(t, scopedWriterEnabled) {
     }
     assert.ok(callback.searchParams.has('code'), callback.searchParams.get('error'));
     const exchange = await localRequest(port, jar, '/oauth/token', {
-      grant_type: 'authorization_code', client_id: client.client_id, redirect_uri: client.redirect_uris[0],
+      grant_type: 'authorization_code', ...clientAuth(), redirect_uri: client.redirect_uris[0],
       code: callback.searchParams.get('code'), code_verifier: verifier, resource,
     });
-    assert.equal(exchange.status, 200, exchange.body);
-    const token = JSON.parse(exchange.body).access_token;
+    const first = JSON.parse(exchange.body);
+    assert.equal(exchange.status, 200, first.error);
+    const initial = checkAccess(first, resource);
+    assert.ok(first.refresh_token);
+    const refresh = (value, extra = {}) => localRequest(port, new Map(), '/oauth/token', {
+      grant_type: 'refresh_token', ...clientAuth(), refresh_token: value, ...extra,
+    });
+    if (resource === reader && scopedWriterEnabled) {
+      const wrong = await refresh(first.refresh_token, { resource: writer });
+      assert.equal(JSON.parse(wrong.body).error, 'invalid_target');
+      const wider = await refresh(first.refresh_token, { scope: 'vault:read vault:write' });
+      assert.equal(JSON.parse(wider.body).error, 'invalid_scope');
+    }
+    // No browser cookies or new authorization. Clients may omit the resource on renewal.
+    const renewed = await refresh(first.refresh_token, useSignedClient ? {} : { resource });
+    const second = JSON.parse(renewed.body);
+    assert.equal(renewed.status, 200, second.error);
+    assert.deepEqual(checkAccess(second, resource), initial);
+    assert.ok(second.refresh_token && second.refresh_token !== first.refresh_token);
+    const third = JSON.parse((await refresh(second.refresh_token)).body);
+    assert.deepEqual(checkAccess(third, resource), initial);
+    assert.ok(third.refresh_token && third.refresh_token !== second.refresh_token);
+    if (resource === reader) {
+      const revoked = await localRequest(port, new Map(), '/oauth/revoke', {
+        ...clientAuth(), token: third.refresh_token, token_type_hint: 'refresh_token',
+      });
+      assert.equal(revoked.status, 200);
+    } else {
+      const used = await refresh(first.refresh_token);
+      assert.equal(JSON.parse(used.body).error, 'invalid_grant');
+    }
+    assert.equal(JSON.parse((await refresh(third.refresh_token)).body).error, 'invalid_grant');
+    const events = stdout.trim().split('\n')
+      .filter(line => line.startsWith('{"event":"oauth_exchange"')).map(line => JSON.parse(line));
+    assert.ok(events.some(event => event.event === 'oauth_exchange' && event.flow === 'refresh'
+      && event.renewable && event.access_seconds === 600 && event.client === new URL(client.client_id).hostname
+      && event.access === (resource === reader ? 'reader' : 'scoped_writer')));
+    assert.ok(!stdout.includes(first.refresh_token) && !stdout.includes(first.access_token));
+    return initial;
+  }
+
+  function checkAccess(response, resource) {
+    assert.ok(response.access_token, response.error);
+    const token = response.access_token;
     const [header, payload, signature] = token.split('.');
     assert.ok(verify('RSA-SHA256', Buffer.from(header + '.' + payload), privateKey, Buffer.from(signature, 'base64url')));
     const claims = JSON.parse(Buffer.from(payload, 'base64url'));
     assert.equal(claims.aud, resource);
+    assert.equal(claims.exp - claims.iat, 600);
+    assert.equal(response.expires_in, 600);
     return new Set(claims.scope.split(' '));
   }
 
@@ -191,3 +276,6 @@ test('OAuth issuer separates read and scoped write consent, audiences and token 
   t => verifyIssuer(t, true));
 test('OAuth issuer rejects writer authorization when the writer is disabled', { timeout: 20000 },
   t => verifyIssuer(t, false));
+
+test('ChatGPT signed client can renew with explicit owner consent when offline_access was omitted',
+  { timeout: 20000 }, t => verifyIssuer(t, true, true));
