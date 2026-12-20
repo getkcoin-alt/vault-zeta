@@ -299,3 +299,7 @@ Apache License 2.0 — see [LICENSE](LICENSE).
 - [Architecture audit](VAULT_AUDIT.md)
 - [Architecture](VAULT_ARCHITECTURE.md), [data schema](MEMORY_SCHEMA.md), [MCP contracts](MCP_TOOLS.md), and [security model](SECURITY_MODEL.md)
 - [Agent integration and deployment](AGENT_INTEGRATION.md) and [Phase 1 changelog](VAULT_CHANGELOG.md)
+
+## Continuity foundation
+
+The [production audit](docs/architecture/current-state.md) describes the deployment and storage boundaries. The [named-agent operating guide](docs/security/named-agent-operations.md) covers provisioning, expiring grants, checkpoint access, deployment and rollback. The [acceptance report](docs/roadmap/mission-001-report.md) records measured synthetic continuity and release status.
