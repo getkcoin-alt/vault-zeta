@@ -890,7 +890,7 @@ mcp = [
 
 [package.metadata]
 requires-dist = [
-    { name = "mcp", marker = "extra == 'dev'", specifier = ">=1.0" },
+    { name = "mcp", marker = "extra == 'dev'", specifier = "==2.3.0" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = ">=1.0" },
     { name = "pyjwt", extras = ["crypto"], marker = "extra == 'dev'", specifier = ">=2.10,<3" },
     { name = "pyjwt", extras = ["crypto"], marker = "extra == 'mcp'", specifier = ">=2.10,<3" },
