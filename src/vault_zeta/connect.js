@@ -51,3 +51,39 @@ if (copyStatus && dialog && fallback) {
     });
   }
 }
+
+const revokeDialog = document.querySelector("#revoke-dialog");
+if (revokeDialog) {
+  const confirm = document.querySelector("#confirm-revoke");
+  const cancel = document.querySelector("#cancel");
+  const error = document.querySelector("#revoke-error");
+  let selected;
+  for (const button of document.querySelectorAll("[data-confirm]")) {
+    button.addEventListener("click", () => {
+      selected = button.dataset.confirm;
+      const row = button.closest("tr");
+      document.querySelector("#revoke-target").textContent = [
+        row.querySelector("strong"), row.querySelector("small"), row.querySelector("td")
+      ].map(element => element.innerText.replaceAll("\n", " · ")).join(" / ");
+      document.querySelector("#revoke-impact").textContent = button.dataset.impact;
+      error.textContent = "";
+      revokeDialog.showModal();
+    });
+  }
+  cancel.addEventListener("click", () => revokeDialog.close());
+  revokeDialog.addEventListener("cancel", event => { if (confirm.disabled) event.preventDefault(); });
+  confirm.addEventListener("click", async () => {
+    confirm.disabled = cancel.disabled = true;
+    try {
+      const response = await fetch("/dashboard/agents/revoke", {
+        method: "POST", credentials: "same-origin", referrerPolicy: "same-origin",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify({ confirm: selected }),
+      });
+      if (!response.ok || !(await response.json()).revoked) throw new Error();
+      location.reload();
+    } catch {
+      error.textContent = "Revocation could not be confirmed. Refresh and check the connection.";
+      confirm.disabled = cancel.disabled = false;
+    }
+  });
+}

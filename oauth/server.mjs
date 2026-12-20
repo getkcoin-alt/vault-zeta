@@ -1,3 +1,4 @@
+import { accessDirectory } from './access.mjs';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -50,6 +51,8 @@ db.exec(`
 const now = () => Math.floor(Date.now() / 1000);
 const get = (row) => row && JSON.parse(row.payload);
 
+const access = accessDirectory(process.env.VAULT_ZETA_ACCESS_DIR, db, resource, writeResource, writeMemoryScope);
+
 class SqliteAdapter {
   constructor(model) {
     this.model = model;
@@ -64,6 +67,7 @@ class SqliteAdapter {
   }
 
   async find(id) {
+    if (this.model === 'Grant' && access?.revoked(id)) return undefined;
     return get(db.prepare(
       'SELECT payload FROM artifacts WHERE model = ? AND id = ? AND expires_at > ?',
     ).get(this.model, id, now()));
@@ -91,16 +95,23 @@ class SqliteAdapter {
 
   async destroy(id) {
     db.prepare('DELETE FROM artifacts WHERE model = ? AND id = ?').run(this.model, id);
+    if (this.model === 'Grant' || this.model === 'RefreshToken') access?.publish();
   }
 
   async revokeByGrantId(grantId) {
     db.prepare("DELETE FROM artifacts WHERE model = ? AND json_extract(payload, '$.grantId') = ?")
       .run(this.model, grantId);
+    access?.publish();
   }
 }
 
 const provider = new Provider(issuer, {
   adapter: SqliteAdapter,
+  extraTokenClaims(_ctx, token) {
+    if (!access) return {};
+    if (access.revoked(token.grantId)) throw new errors.InvalidGrant('Access revoked');
+    return { vz_grant: access.key(token.grantId) };
+  },
   jwks: { keys: [jwk] },
   clients: [],
   cookies: {
@@ -162,6 +173,7 @@ provider.proxy = true;
 provider.on('grant.success', ctx => {
   const id = ctx.oidc.client.clientId;
   if (!clientRedirects.has(id)) return;
+  access?.publish();
   console.info(JSON.stringify({
     event: 'oauth_exchange',
     client: new URL(id).hostname,

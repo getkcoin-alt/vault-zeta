@@ -165,7 +165,12 @@ The bearer credential grants access to the whole vault. Share it only with agent
 to read and modify that vault, and restart the server after rotating it. Clients must
 support explicit bearer headers. This setup does not provide OAuth discovery or login.
 
-### Read-only owner dashboard
+### Owner dashboard
+
+**Agents** shows remote credentials, permissions, last authenticated activity and
+OAuth renewal history. Owners can revoke one grant or token at a time. This is
+opt-in and requires coordinated configuration on the issuer, MCP listeners and
+dashboard. See [Agent access and rollback](docs/security/agent-access.md).
 
 The dashboard browses the existing SQLite vault through a read-only connection. It
 shows memory search and correction history alongside mission snapshots, tasks, and

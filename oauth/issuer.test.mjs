@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { createHash, generateKeyPairSync, randomBytes, sign, verify } from 'node:crypto';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { spawn, spawnSync } from 'node:child_process';
+import { createHash, createPublicKey, generateKeyPairSync, randomBytes, sign, verify } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { request } from 'node:http';
 import { createServer } from 'node:net';
 import { once } from 'node:events';
@@ -60,7 +60,7 @@ function localRequest(port, jar, path, form) {
   });
 }
 
-async function verifyIssuer(t, scopedWriterEnabled, useSignedClient = false) {
+async function verifyIssuer(t, scopedWriterEnabled, useSignedClient = false, dashboard = false) {
   const clientKeys = useSignedClient && generateKeyPairSync('rsa', { modulusLength: 2048 });
   const client = useSignedClient ? {
     ...claude, client_id: 'https://chatgpt.com/oauth/client.json', client_name: 'ChatGPT test fixture',
@@ -115,6 +115,14 @@ async function verifyIssuer(t, scopedWriterEnabled, useSignedClient = false) {
   const serverPath = new URL('./server.mjs', import.meta.url);
   const env = { ...process.env, PORT: String(port), STATE_DIRECTORY: dir, CREDENTIALS_DIRECTORY: dir,
     VAULT_ZETA_OAUTH_ISSUER: issuer };
+  delete env.VAULT_ZETA_ACCESS_DIR;
+  if (dashboard) {
+    env.VAULT_ZETA_ACCESS_DIR = dir;
+    await mkdir(join(dir, 'agents'));
+    await mkdir(join(dir, 'activity'));
+    await mkdir(join(dir, 'oauth'));
+    await mkdir(join(dir, 'revoked'));
+  }
   delete env.VAULT_ZETA_OAUTH_WRITE_MEMORY_SCOPE;
   if (scopedWriterEnabled) env.VAULT_ZETA_OAUTH_WRITE_MEMORY_SCOPE = vaultScope;
   const child = spawn(process.execPath, ['--import', fetchHook, fileURLToPath(serverPath)], {
@@ -232,7 +240,31 @@ async function verifyIssuer(t, scopedWriterEnabled, useSignedClient = false) {
     const third = JSON.parse((await refresh(second.refresh_token)).body);
     assert.deepEqual(checkAccess(third, resource), initial);
     assert.ok(third.refresh_token && third.refresh_token !== second.refresh_token);
-    if (resource === reader) {
+    if (dashboard) {
+      const claims = token => JSON.parse(Buffer.from(token.split('.')[1], 'base64url'));
+      const key = claims(first.access_token).vz_grant;
+      assert.match(key, /^oauth-[a-f0-9]{64}$/);
+      assert.equal(key, claims(third.access_token).vz_grant);
+      const json = await readFile(join(dir, 'oauth', 'connections.json'), 'utf8');
+      const row = JSON.parse(json).find(entry => entry.key === key);
+      assert.ok(row.renewed && row.renew > row.renewed && row.renew <= row.expires);
+      assert.equal(row.name, useSignedClient ? 'ChatGPT' : 'Claude');
+      assert.equal(row.scope, resource === reader ? 'Entire vault' : vaultScope);
+      assert.ok(!json.includes(third.refresh_token) && !json.includes(third.access_token));
+      if (process.env.VAULT_ZETA_TEST_DASHBOARD === '1') {
+        // Exercise the actual owner action and MCP listener when the Python dev stack is installed.
+        const result = spawnSync('python', ['tests/issuer_dashboard_check.py'], {
+          cwd: fileURLToPath(new URL('../', import.meta.url)), env: { ...env, PYTHONPATH: 'src' },
+          input: JSON.stringify({
+            token: third.access_token, resource, vaultScope, name: row.name,
+            publicKey: createPublicKey(privateKey).export({ format: 'jwk' }),
+          }),
+        });
+        assert.equal(result.status, 0, 'Dashboard or MCP grant check failed');
+      } else {
+        await writeFile(join(dir, 'revoked', key), '');
+      }
+    } else if (resource === reader) {
       const revoked = await localRequest(port, new Map(), '/oauth/revoke', {
         ...clientAuth(), token: third.refresh_token, token_type_hint: 'refresh_token',
       });
@@ -279,3 +311,8 @@ test('OAuth issuer rejects writer authorization when the writer is disabled', { 
 
 test('ChatGPT signed client can renew with explicit owner consent when offline_access was omitted',
   { timeout: 20000 }, t => verifyIssuer(t, true, true));
+
+test('Owner revocation blocks renewal of signed ChatGPT grants', { timeout: 60000 },
+  t => verifyIssuer(t, true, true, true));
+test('Owner revocation blocks renewal of Claude grants', { timeout: 60000 },
+  t => verifyIssuer(t, true, false, true));
