@@ -79,3 +79,30 @@ stable record ID, fact key, scope and entity. Review the current live record,
 validate the replacement, use `memory_update` with an explicit reason, link
 the successor, and verify recall and lineage. No automatic update or deployment
 is implied by this runbook.
+
+## Optional single-version access for scoped bearer clients
+
+After owner approval, a dedicated Streamable HTTP listener with an existing
+`--memory-scope` can additionally use `--read-pin UUID SHA256`. Apply this
+argument only to individually approved service instances. Keep the original
+bearer and writable scope. Never put the bearer in the command line.
+
+On the host, independently compare the active record against the reviewed
+registration manifest, including the content, scope, fact key, metadata,
+source, fingerprint and UUID. Reject ambiguous or conflicting candidates.
+With the matching release and a read-only store, calculate the pin using
+`vault_zeta.mcp_server.read_pin_digest(store.get_memory(approved_uuid))`.
+This SHA-256 covers the canonical JSON of the complete memory response.
+It is distinct from the source document's Git blob fingerprint.
+
+Restart the selected listener and use the manifest's exact, explicitly
+scoped memory_search call. The plain and double-quoted fact key are accepted.
+Other queries, history, list, memory_get, context, related records, writes
+and updates get no additional access. Default search stays in the home scope.
+Check the returned ID and source in each client. Test a different query in
+the same scope and require forbidden_scope. Confirm normal home-scope recall.
+
+Missing, changed, expired, archived, stale, conflicting or superseded records
+fail closed. A successor requires fresh owner approval and a new pin.
+To revoke, remove the per-instance option and restart that listener. Recheck
+denial and home-scope recall. No database rollback or token changes are needed.

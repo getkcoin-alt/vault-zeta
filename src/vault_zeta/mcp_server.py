@@ -43,6 +43,7 @@ Run:
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
 import os
@@ -248,10 +249,22 @@ def _task_dict(t) -> dict:
     }
 
 
+def read_pin_digest(record) -> str:
+    """Bind operator approval to the complete returned version, including provenance."""
+    payload = VaultIntelligence.encode_json(memory_result(record))
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
 def create_server(
     db_path: str = DB_PATH, *, http_token: str | None = None, oauth: OAuthResource | None = None,
     allowed_scope: str | None = None, agent_policy: AgentPolicy | None = None,
+    read_pin: tuple[str, str] | None = None,
 ) -> FastMCP:
+    if read_pin is not None:
+        memory_id, digest = read_pin
+        if (http_token is None or allowed_scope is None or oauth is not None or agent_policy is not None
+                or str(uuid.UUID(memory_id)) != memory_id or not re.fullmatch(r"[a-f0-9]{64}", digest)):
+            raise ValueError("Read pin requires a scoped bearer listener, canonical UUID and SHA-256")
     if agent_policy is not None:
         if http_token is not None or oauth is not None or allowed_scope is not None:
             raise ValueError("Named agents require a dedicated listener")
@@ -294,6 +307,20 @@ def create_server(
         if allowed_scope is not None and include_history:
             raise OperationError("forbidden_history", "This agent grant exposes live memory only.")
         return intelligence.scope(scope)
+
+    def pinned_search(query, scope):
+        # Never pass a foreign scope to FTS, to another tool, or to a write path.
+        try:
+            record = store.get_memory(read_pin[0])
+        except KeyError:
+            return None
+        if (record.scope == scope and record.fact_key
+                and query in (record.fact_key, f'"{record.fact_key}"')
+                and record.state in {"current", "unverified"}
+                and read_pin_digest(record) == read_pin[1]):
+            audit("pinned_memory_read", principal=intelligence.principal, memory_id=record.id)
+            return record
+        return None
 
     def legacy_error(tool, exc, **fields):
         if isinstance(exc, OperationError):
@@ -390,6 +417,11 @@ def create_server(
     ) -> str:
         """Search Vault Zeta's long-term memory using FTS5 lexical search."""
         try:
+            if (read_pin and scope is not None and scope != allowed_scope
+                    and not include_stale and not include_superseded):
+                pinned = pinned_search(query, scope)
+                if pinned is not None:
+                    return _fmt({"query": query, "count": 1, "memories": [intelligence.present(pinned)]})
             hits = store.search(
                 query,
                 scope=search_scope(scope, include_stale or include_superseded),
@@ -871,6 +903,8 @@ def main():
         help="Port for HTTP/SSE transport (default: 8000)",
     )
     parser.add_argument("--memory-scope", help="Restrict an agent instance to live memory in one exact scope")
+    parser.add_argument("--read-pin", nargs=2, metavar=("UUID", "SHA256"),
+                        help="Allow exact-key memory_search for one approved live version")
     parser.add_argument("--oauth-issuer")
     parser.add_argument("--oauth-resource")
     parser.add_argument("--oauth-public-key", type=Path)
@@ -902,6 +936,10 @@ def main():
     oauth_args = (args.oauth_issuer, args.oauth_resource, args.oauth_public_key)
     use_oauth = any(value is not None for value in (*oauth_args, args.oauth_write_memory_scope))
     http_token = os.environ.get(HTTP_TOKEN_ENV)
+    if args.read_pin is not None and (
+        args.transport != "streamable-http" or not args.memory_scope or args.agent_grant is not None or use_oauth
+    ):
+        parser.error("--read-pin requires a scope-bound Streamable HTTP bearer listener")
     if args.agent_grant is not None:
         if (not MCP_V2 or args.transport != "streamable-http" or args.memory_scope is not None
                 or use_oauth or http_token is not None):
@@ -933,7 +971,8 @@ def main():
 
     if http_token is None:
         parser.error(f"MCP HTTP requires {HTTP_TOKEN_ENV}")
-    server = open_server(http_token=http_token, allowed_scope=args.memory_scope)
+    server = open_server(http_token=http_token, allowed_scope=args.memory_scope,
+                         read_pin=tuple(args.read_pin) if args.read_pin else None)
 
     if MCP_V2:
         server.run(transport=args.transport, host=args.host, port=args.port)
