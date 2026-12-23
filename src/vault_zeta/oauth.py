@@ -85,7 +85,7 @@ class OAuthResource:
             "resource_name": "Vault Zeta",
         })
 
-    def check(self, token: str) -> int:
+    def check(self, token: str, access=None) -> int:
         try:
             decoded = jwt.decode_complete(
                 token, self.key, algorithms=["RS256"], audience=self.resource, issuer=self.issuer,
@@ -97,11 +97,18 @@ class OAuthResource:
         if decoded["header"].get("typ") != "at+jwt" or claims["sub"] != "vault-owner":
             return 401
         scopes = claims.get("scope", "")
-        return 200 if isinstance(scopes, str) and set(self.required_scopes) <= set(scopes.split()) else 403
+        if not isinstance(scopes, str) or not set(self.required_scopes) <= set(scopes.split()):
+            return 403
+        if access:
+            key = claims.get("vz_grant")
+            if not isinstance(key, str) or not key.startswith("oauth-") or not access.admit(key):
+                return 401
+        return 200
 
 
 class OAuthAccess:
-    def __init__(self, app: ASGIApp, *, settings: OAuthResource) -> None:
+    def __init__(self, app: ASGIApp, *, settings: OAuthResource, access=None) -> None:
+        self.access = access
         self.app = app
         self.settings = settings
 
@@ -116,7 +123,7 @@ class OAuthAccess:
         if len(authorization) == 1:
             scheme, _, token = authorization[0].partition(" ")
             if scheme.lower() == "bearer" and token:
-                status = self.settings.check(token)
+                status = self.settings.check(token, self.access)
         if status == 200:
             await self.app(scope, receive, send)
             return

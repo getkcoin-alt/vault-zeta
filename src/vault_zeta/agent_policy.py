@@ -103,14 +103,17 @@ class AgentPolicy:
 
 
 class AgentAccess:
-    def __init__(self, app, policy: AgentPolicy):
+    def __init__(self, app, policy: AgentPolicy, access=None, key=None):
+        self.access, self.key = access, key
         self.app, self.policy = app, policy
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http":
             headers = Headers(scope=scope).getlist("authorization")
             scheme, _, value = headers[0].partition(" ") if len(headers) == 1 else ("", "", "")
-            if scheme.lower() != "bearer" or not self.policy.accepts(value):
+            if scheme.lower() != "bearer" or not self.policy.accepts(value) or (
+                self.access and not self.access.admit(self.key)
+            ):
                 audit("authentication_rejected", listener=self.policy.grant.agent)
                 await PlainTextResponse(
                     "Authentication required",

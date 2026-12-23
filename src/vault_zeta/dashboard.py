@@ -1,11 +1,13 @@
-"""Owner-only, read-only browser views for the Vault Zeta store."""
+"""Owner dashboard with read-only vault browsing and optional agent access management."""
 
 from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import hmac
 import json
+import secrets
 from contextlib import asynccontextmanager
 from html import escape
 from pathlib import Path
@@ -19,6 +21,9 @@ from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, R
 from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from .access import AccessDirectory, token_key
+from .agent_policy import configure_audit
+from .agents_view import agents_content, revoke_access
 from .models import MemoryRecord
 from .store import VaultZetaStore
 
@@ -63,10 +68,11 @@ def link(route: str, **params: str) -> str:
 
 
 def layout(title: str, active: str, content: str, *, status: int = 200) -> HTMLResponse:
+    badge = "Owner" if active == "agents" else "Read-only"
     current_page = ' aria-current="page"'
     navigation = "".join(
         f'<a href="{link(route)}"{current_page if route == active else ""}>{label}</a>'
-        for route, label in (("", "Overview"), ("memories", "Memories"), ("missions", "Missions"), ("connect", "Connect"))
+        for route, label in (("", "Overview"), ("memories", "Memories"), ("missions", "Missions"), ("agents", "Agents"), ("connect", "Connect"))
     )
     return HTMLResponse(
         f'<!doctype html><html lang="en"><head><meta charset="utf-8">'
@@ -75,7 +81,7 @@ def layout(title: str, active: str, content: str, *, status: int = 200) -> HTMLR
         f'<script src="{link("connect.js")}" defer></script>'
         f'</head><body><a class="skip" href="#content">Skip to content</a><header class="top">'
         f'<div class="shell top-inner"><a class="brand" href="{link("")}"><span aria-hidden="true">Z</span>'
-        f'Vault Zeta</a><nav aria-label="Vault navigation">{navigation}</nav><span class="badge">Read-only</span>'
+        f'Vault Zeta</a><nav aria-label="Vault navigation">{navigation}</nav><span class="badge">{badge}</span>'
         f'</div></header><main id="content" class="shell content" tabindex="-1">{content}</main></body></html>',
         status_code=status,
         headers=SECURITY_HEADERS,
@@ -327,11 +333,20 @@ def client_config(client: str, url: str, token: str) -> dict:
     raise ValueError("Unknown MCP client")
 
 
+def token_available(state, token):
+    return not state.access or state.access.revoked_at(token_key(hashlib.sha256(token.encode()).hexdigest())) is None
+
+
 def connect_page(request: Request) -> HTMLResponse:
     url = request.app.state.mcp_url
     if not url:
         return layout("Connect", "connect", '<h1>Connect</h1><p>The hosted MCP URL is not configured.</p>')
     configured = request.app.state.mcp_token_file is not None
+    if configured and request.app.state.access:
+        try:
+            configured = token_available(request.app.state, request.app.state.mcp_token_file.read_text().strip())
+        except OSError:
+            configured = False
     oauth_url = request.app.state.mcp_oauth_url
     cards = "".join(
         f'<section class="panel"><h2>{title}</h2><p class="empty">{steps}</p>'
@@ -373,7 +388,7 @@ def connect_page(request: Request) -> HTMLResponse:
         'Copy bearer token</button></div>'
         '<p class="empty">For other apps, use this URL with Streamable HTTP and a Bearer authorization header. '
         'The token grants access to the whole vault. Keep copied configurations private.</p>'
-        + ('' if configured else '<p>The dashboard has no configured MCP credential.</p>')
+        + ('' if configured else '<p>Shared credential unavailable. Check Agent access.</p>')
         + f'</section>{oauth_panel}<p role="status" id="copy-status" class="copy-status"></p>'
         + f'<div class="panels">{cards}'
         '<section class="panel"><h2>Claude web and desktop</h2>'
@@ -412,7 +427,7 @@ async def connect_copy(request: Request) -> JSONResponse:
         raise HTTPException(400, "Unknown MCP client")
     try:
         token = token_file.read_text().strip()
-        if not token:
+        if not token or not token_available(request.app.state, token):
             raise OSError("Empty credential")
     except OSError as exc:
         raise HTTPException(503, "MCP credential is unavailable") from exc
@@ -451,6 +466,9 @@ def create_dashboard(
     async def redirect(request: Request) -> RedirectResponse:
         return RedirectResponse(link(""), headers=SECURITY_HEADERS)
 
+    def agents(request: Request) -> HTMLResponse:
+        return layout("Agent access", "agents", agents_content(request.app.state))
+
     def static_asset(request: Request) -> Response:
         name = request.url.path.rsplit("/", 1)[-1]
         media_type = "text/css" if name.endswith(".css") else "text/javascript"
@@ -462,11 +480,16 @@ def create_dashboard(
             Route(link("memory"), memory_detail), Route(link("missions"), missions),
             Route(link("mission"), mission_detail), Route(link("dashboard.css"), static_asset),
             Route(link("connect.js"), static_asset), Route(link("connect"), connect_page),
+            Route(link("agents"), agents), Route(link("agents/revoke"), revoke_access, methods=["POST"]),
             Route(link("connect/copy"), connect_copy, methods=["POST"]),
         ],
         lifespan=lifespan,
         exception_handlers={HTTPException: error},
     )
+    app.state.access = AccessDirectory.configured()
+    if app.state.access and not (mcp_url or mcp_oauth_url):
+        raise ValueError("Agent access requires a configured public MCP URL for origin checks")
+    app.state.confirmation_key = secrets.token_bytes(32)
     app.state.mcp_url = mcp_url
     app.state.mcp_token_file = mcp_token_file
     app.state.mcp_oauth_url = mcp_oauth_url
@@ -490,6 +513,8 @@ def main() -> None:
         args.db, username=args.username, password=args.password_file.read_text().strip(),
         mcp_url=args.mcp_url, mcp_token_file=args.mcp_token_file, mcp_oauth_url=args.mcp_oauth_url,
     )
+    if app.state.access:
+        configure_audit()
     uvicorn.run(app, host="127.0.0.1", port=args.port, access_log=False)
 
 
