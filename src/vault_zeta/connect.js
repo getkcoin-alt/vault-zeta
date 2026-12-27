@@ -87,3 +87,80 @@ if (revokeDialog) {
     }
   });
 }
+
+const policyDialog = document.querySelector("#policy-dialog");
+if (policyDialog) {
+  const field = id => document.getElementById("policy-" + id);
+  const save = document.getElementById("save-policy");
+  const cancel = document.getElementById("cancel-policy");
+  const project = field("project");
+  const until = field("until");
+  const timeValue = ms => new Date(ms - new Date(ms).getTimezoneOffset() * 60000).toISOString().slice(0, 19);
+  let policy;
+
+  function checkProject() {
+    const pin = field("actions").querySelector('[value="memory.pin"]');
+    if (pin) {
+      pin.disabled = !field("actions").querySelector('[value="memory.read"]').checked;
+      if (pin.disabled) pin.checked = false;
+    }
+    const missions = field("actions").querySelector('[value="mission.read"]');
+    if (missions && !policy.fixed) {
+      missions.disabled = Boolean(project.value);
+      if (missions.disabled) missions.checked = false;
+    }
+  }
+
+  project.addEventListener("input", checkProject);
+  field("actions").addEventListener("change", checkProject);
+  for (const button of document.querySelectorAll("[data-policy]")) {
+    button.addEventListener("click", () => {
+      policy = JSON.parse(button.dataset.policy);
+      const name = button.closest("tr").querySelector("strong").textContent;
+      field("target").textContent = [name, policy.principal, policy.scope].join(" · ");
+      field("actions").replaceChildren();
+      for (const action of policy.ceiling) {
+        const input = document.createElement("input");
+        input.type = "checkbox";
+        input.value = action;
+        input.checked = policy.actions.includes(action);
+        const label = document.createElement("label");
+        label.append(input, action);
+        field("actions").append(label);
+      }
+      project.value = policy.project || "";
+      project.readOnly = Boolean(policy.fixed);
+      field("note").textContent = policy.pin ? "memory.pin also permits one exact record outside the project. It requires memory.read." :
+        policy.fixed ? "Only the operator can change this project." :
+        "Leave blank for all projects. An exact project excludes vault-wide history, entities and missions.";
+      checkProject();
+      const now = Date.now();
+      const max = Math.min((policy.expires || Infinity) * 1000, now + 365 * 86400000);
+      until.min = timeValue(now + 1000);
+      until.max = timeValue(max);
+      until.value = timeValue(policy.until ? policy.until * 1000 : Math.min(max, now + 86400000));
+      field("error").textContent = "";
+      policyDialog.showModal();
+    });
+  }
+  cancel.addEventListener("click", () => policyDialog.close());
+  policyDialog.addEventListener("cancel", event => { if (save.disabled) event.preventDefault(); });
+  field("form").addEventListener("submit", async event => {
+    event.preventDefault();
+    const actions = Array.from(field("actions").querySelectorAll(":checked"), i => i.value);
+    const body = {confirm: policy.confirm, actions, project: project.value || null,
+                  until: Math.floor(new Date(until.value).getTime() / 1000)};
+    save.disabled = cancel.disabled = true;
+    try {
+      const result = await fetch("/dashboard/agents/permissions", {
+        method: "POST", credentials: "same-origin", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(body),
+      });
+      if (!result.ok || !(await result.json()).saved) throw new Error();
+      location.reload();
+    } catch {
+      field("error").textContent = "Could not confirm changes. Refresh and check the project and expiry.";
+      save.disabled = cancel.disabled = false;
+    }
+  });
+}

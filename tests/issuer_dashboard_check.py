@@ -1,5 +1,6 @@
 """Optional integration bridge for issuer.test.mjs. Takes a disposable JWT on stdin."""
 
+import asyncio
 import json
 import os
 import sys
@@ -8,6 +9,8 @@ from pathlib import Path
 from starlette.testclient import TestClient
 
 from test_agent_dashboard import HEADERS, LOGIN, ORIGIN, REVOKE, confirmation, initialize
+from test_agent_permissions import approve, settings
+from test_foundation import client, call
 from test_mcp_http_auth import running_server
 from vault_zeta import VaultZetaStore
 from vault_zeta.dashboard import create_dashboard
@@ -25,7 +28,22 @@ def main():
     ]
     if "oauth-write" in fixture["resource"]:
         args.extend(["--oauth-write-memory-scope", fixture["vaultScope"]])
-    with VaultZetaStore(root / "vault.db"):
+    scope = fixture["vaultScope"]
+    name, token = fixture["name"], fixture["token"]
+    initial = fixture["stage"] == "approve"
+
+    async def recall(port, principal):
+        async with client(port, token) as session:
+            identity = await call(session, "agent_identity")
+            assert identity["principal"] == principal
+            assert identity["actions"] == ["memory.read"]
+            hits = await call(session, "memory_search", query="renewal", scope=scope)
+            assert any(m["content"] == "renewal canary" for m in hits["memories"])
+            assert (await session.call_tool("memory_store", {})).is_error
+
+    with VaultZetaStore(root / "vault.db") as db:
+        if initial:
+            db.add_memory(kind="semantic", scope=scope, content="renewal canary")
         app = create_dashboard(
             root / "vault.db", username=LOGIN[0], password=LOGIN[1], mcp_url=ORIGIN + "/mcp",
         )
@@ -34,8 +52,15 @@ def main():
             running_server(root, "streamable-http", None, *args) as port,
         ):
             owner.auth = LOGIN
-            assert initialize(port, fixture["token"]) == 200
-            data = confirmation(owner, fixture["name"])
+            if initial:
+                assert initialize(port, token) == 403
+                assert approve(owner, name, ["memory.read"], scope).status_code == 200
+            config = settings(owner, name)
+            assert config["actions"] == ["memory.read"]
+            asyncio.run(recall(port, config["principal"]))
+            if initial:
+                return
+            data = confirmation(owner, name)
             assert owner.post(REVOKE, headers=HEADERS, json=data).status_code == 200
             assert initialize(port, fixture["token"]) == 401
 
