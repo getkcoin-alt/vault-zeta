@@ -11,6 +11,7 @@ from mcp.types import ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field
 
 from .agent_policy import audit
+from .permissions import current
 
 from .intelligence import MemoryInput, OperationError, VaultIntelligence
 from .redact import SecretInVault, assert_clean_structure
@@ -65,10 +66,12 @@ def storage_error(exc: sqlite3.DatabaseError) -> tuple[str, str]:
 def handle_errors(function, principal=None):
     @wraps(function)
     def wrapped(*args, **kwargs):
+        caller = current.get()
+        actor = caller.principal if caller else principal
         try:
             result = function(*args, **kwargs)
             if principal is not None:
-                audit("tool_completed", principal=principal, tool=function.__name__)
+                audit("tool_completed", principal=actor, tool=function.__name__)
             return {"ok": True, **result}
         except OperationError as exc:
             code, message = exc.code, str(exc)
@@ -84,7 +87,7 @@ def handle_errors(function, principal=None):
             code, message = storage_error(exc)
         except Exception:
             code, message = "internal_error", "The vault could not complete the request."
-        audit("tool_rejected", principal=principal, tool=function.__name__, reason=code)
+        audit("tool_rejected", principal=actor, tool=function.__name__, reason=code)
         failure = {"ok": False, "error": code, "message": message}
         if function.__name__ == "vault_health":
             failure["ready"] = False
@@ -109,7 +112,7 @@ def register_intelligence_tools(server, api: VaultIntelligence):
 
         return register
 
-    if api.grant is not None:
+    if api.grant is not None and not server.managed:
         @tool(read=True)
         def agent_identity() -> dict[str, Any]:
             """Return the principal and grants bound to this authenticated listener."""
@@ -303,6 +306,9 @@ def register_intelligence_tools(server, api: VaultIntelligence):
                        {"mission_id": mission_id, "revision": expected_revision, **changes}, write)
 
     def find_evidence(memory_id):
+        caller = current.get()
+        if caller and "memory.read" not in caller.actions:
+            return None
         if api.grant is not None and "memory.read" not in api.grant.actions:
             return None
         try:
@@ -348,7 +354,7 @@ def register_intelligence_tools(server, api: VaultIntelligence):
         return {
             "profile": "owner" if api.allowed_scope is None else "scope-bound",
             "scope": api.allowed_scope,
-            "tools": sorted(server.tool_names),
+            "tools": sorted(server.visible_tools()),
             "provider_independent": True,
             "vector_search": False,
         }

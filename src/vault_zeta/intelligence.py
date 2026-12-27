@@ -12,6 +12,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from .agent_policy import AgentGrant
+from .permissions import current
 from .models import MemoryRecord
 from .redact import assert_clean_structure
 from .store import RevisionConflict, VaultZetaStore
@@ -62,15 +63,35 @@ class VaultIntelligence:
     def __init__(self, store: VaultZetaStore, allowed_scope: str | None, grant: AgentGrant | None = None):
         self.grant = grant
         self.store = store
-        self.allowed_scope = allowed_scope
-        self.principal = "owner" if allowed_scope is None else "scope/" + allowed_scope
+        self._scope = allowed_scope
+        self._principal = "owner" if allowed_scope is None else "scope/" + allowed_scope
 
-        self.receipt_principal = self.principal
+        self._receipt_principal = self.principal
         if grant is not None:
-            self.principal = "agent/" + grant.agent
+            self._principal = "agent/" + grant.agent
             authority = {"scope": grant.scope, "mission": grant.mission, "actions": sorted(grant.actions)}
             domain = hashlib.sha256(self.encode_json(authority).encode()).hexdigest()
-            self.receipt_principal = self.principal + "@" + domain
+            self._receipt_principal = self.principal + "@" + domain
+
+    @property
+    def principal(self):
+        caller = current.get()
+        return caller.principal if caller else self._principal
+
+    @property
+    def allowed_scope(self):
+        caller = current.get()
+        return caller.project if caller else self._scope
+
+    @property
+    def receipt_principal(self):
+        caller = current.get()
+        if not caller or self.grant is not None:
+            return self._receipt_principal
+        # Preserve retries across access-token renewal and permission edits.
+        # Each tool is authorized again before any cached response is read.
+        domain = self.encode_json({"scope": caller.project, "mission": caller.mission})
+        return caller.principal + "@" + hashlib.sha256(domain.encode()).hexdigest()
 
     def check_mission(self, mission_id):
         if self.grant is not None and self.grant.mission != mission_id:

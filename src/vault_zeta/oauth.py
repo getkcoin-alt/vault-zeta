@@ -85,7 +85,7 @@ class OAuthResource:
             "resource_name": "Vault Zeta",
         })
 
-    def check(self, token: str, access=None) -> int:
+    def check(self, token: str, access=None, request=None) -> int:
         try:
             decoded = jwt.decode_complete(
                 token, self.key, algorithms=["RS256"], audience=self.resource, issuer=self.issuer,
@@ -101,8 +101,10 @@ class OAuthResource:
             return 403
         if access:
             key = claims.get("vz_grant")
-            if not isinstance(key, str) or not key.startswith("oauth-") or not access.admit(key):
-                return 401
+            if not isinstance(key, str) or not key.startswith("oauth-") or not access.admit(
+                key, request, write_scope=self.write_memory_scope
+            ):
+                return 403 if request and request.get("vault.approval_required") else 401
         return 200
 
 
@@ -123,9 +125,14 @@ class OAuthAccess:
         if len(authorization) == 1:
             scheme, _, token = authorization[0].partition(" ")
             if scheme.lower() == "bearer" and token:
-                status = self.settings.check(token, self.access)
+                status = self.settings.check(token, self.access, scope)
         if status == 200:
             await self.app(scope, receive, send)
+            return
+        if scope.get("vault.approval_required"):
+            # A fresh access token cannot grant owner approval.
+            await PlainTextResponse("Owner approval required", status_code=403,
+                                    headers={"Cache-Control": "no-store"})(scope, receive, send)
             return
         challenge = self.settings.challenge
         if status == 403:

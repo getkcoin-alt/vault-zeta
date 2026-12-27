@@ -116,12 +116,17 @@ async function verifyIssuer(t, scopedWriterEnabled, useSignedClient = false, das
   const env = { ...process.env, PORT: String(port), STATE_DIRECTORY: dir, CREDENTIALS_DIRECTORY: dir,
     VAULT_ZETA_OAUTH_ISSUER: issuer };
   delete env.VAULT_ZETA_ACCESS_DIR;
+  delete env.VAULT_ZETA_REQUIRE_APPROVAL;
   if (dashboard) {
     env.VAULT_ZETA_ACCESS_DIR = dir;
     await mkdir(join(dir, 'agents'));
     await mkdir(join(dir, 'activity'));
     await mkdir(join(dir, 'oauth'));
     await mkdir(join(dir, 'revoked'));
+    if (process.env.VAULT_ZETA_TEST_DASHBOARD === '1') {
+      await mkdir(join(dir, 'policies'), { mode: 0o750 });
+      env.VAULT_ZETA_REQUIRE_APPROVAL = '1';
+    }
   }
   delete env.VAULT_ZETA_OAUTH_WRITE_MEMORY_SCOPE;
   if (scopedWriterEnabled) env.VAULT_ZETA_OAUTH_WRITE_MEMORY_SCOPE = vaultScope;
@@ -153,6 +158,17 @@ async function verifyIssuer(t, scopedWriterEnabled, useSignedClient = false, das
     }
   }
   assert.equal(metadata?.status, 200, stderr);
+
+  function exerciseAgent(token, resource, stage) {
+    const result = spawnSync('python', ['tests/issuer_dashboard_check.py'], {
+      cwd: fileURLToPath(new URL('../', import.meta.url)), env: { ...env, PYTHONPATH: 'src' },
+      input: JSON.stringify({
+        token, resource, vaultScope, stage, name: useSignedClient ? 'ChatGPT' : 'Claude',
+        publicKey: createPublicKey(privateKey).export({ format: 'jwk' }),
+      }),
+    });
+    assert.equal(result.status, 0, 'Owner/MCP check failed at ' + stage);
+  }
 
   async function authorize(resource, scope, approve) {
     const verifier = randomBytes(32).toString('base64url');
@@ -222,6 +238,7 @@ async function verifyIssuer(t, scopedWriterEnabled, useSignedClient = false, das
     assert.equal(exchange.status, 200, first.error);
     const initial = checkAccess(first, resource);
     assert.ok(first.refresh_token);
+    if (env.VAULT_ZETA_REQUIRE_APPROVAL) exerciseAgent(first.access_token, resource, 'approve');
     const refresh = (value, extra = {}) => localRequest(port, new Map(), '/oauth/token', {
       grant_type: 'refresh_token', ...clientAuth(), refresh_token: value, ...extra,
     });
@@ -250,17 +267,11 @@ async function verifyIssuer(t, scopedWriterEnabled, useSignedClient = false, das
       assert.ok(row.renewed && row.renew > row.renewed && row.renew <= row.expires);
       assert.equal(row.name, useSignedClient ? 'ChatGPT' : 'Claude');
       assert.equal(row.scope, resource === reader ? 'Entire vault' : vaultScope);
+      assert.equal(row.read_vault, resource === reader);
+      assert.equal(row.write_scope, resource === reader ? null : vaultScope);
       assert.ok(!json.includes(third.refresh_token) && !json.includes(third.access_token));
       if (process.env.VAULT_ZETA_TEST_DASHBOARD === '1') {
-        // Exercise the actual owner action and MCP listener when the Python dev stack is installed.
-        const result = spawnSync('python', ['tests/issuer_dashboard_check.py'], {
-          cwd: fileURLToPath(new URL('../', import.meta.url)), env: { ...env, PYTHONPATH: 'src' },
-          input: JSON.stringify({
-            token: third.access_token, resource, vaultScope, name: row.name,
-            publicKey: createPublicKey(privateKey).export({ format: 'jwk' }),
-          }),
-        });
-        assert.equal(result.status, 0, 'Dashboard or MCP grant check failed');
+        exerciseAgent(third.access_token, resource, 'recall-and-revoke');
       } else {
         await writeFile(join(dir, 'revoked', key), '');
       }

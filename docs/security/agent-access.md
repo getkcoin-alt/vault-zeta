@@ -5,6 +5,10 @@ the instrumented remote MCP listeners on one host. It never receives a token,
 the OAuth database, or the list of memories accessed. The memory database stays
 read-only for the dashboard. Local stdio clients have no server credential.
 
+For per-agent permissions and deadlines, see
+[Individual agent access](individual-agents.md). The instructions below
+describe the base registry and revocation behavior.
+
 ## Reading the list
 
 - A row identifies an OAuth consent grant, a dedicated bearer credential, or

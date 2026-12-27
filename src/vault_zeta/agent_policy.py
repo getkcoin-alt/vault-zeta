@@ -112,7 +112,7 @@ class AgentAccess:
             headers = Headers(scope=scope).getlist("authorization")
             scheme, _, value = headers[0].partition(" ") if len(headers) == 1 else ("", "", "")
             if scheme.lower() != "bearer" or not self.policy.accepts(value) or (
-                self.access and not self.access.admit(self.key)
+                self.access and not self.access.admit(self.key, scope)
             ):
                 audit("authentication_rejected", listener=self.policy.grant.agent)
                 await PlainTextResponse(

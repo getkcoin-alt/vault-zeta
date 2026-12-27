@@ -23,7 +23,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .access import AccessDirectory, token_key
 from .agent_policy import configure_audit
-from .agents_view import agents_content, revoke_access
+from .agents_view import agents_content, change_access
 from .models import MemoryRecord
 from .store import VaultZetaStore
 
@@ -334,11 +334,29 @@ def client_config(client: str, url: str, token: str) -> dict:
 
 
 def token_available(state, token):
+    if state.access and state.access.managed:
+        return False
     return not state.access or state.access.revoked_at(token_key(hashlib.sha256(token.encode()).hexdigest())) is None
 
 
 def connect_page(request: Request) -> HTMLResponse:
     url = request.app.state.mcp_url
+    if request.app.state.access and request.app.state.access.managed:
+        oauth_url = request.app.state.mcp_oauth_url
+        endpoint = (
+            f'<section class="panel endpoint"><h2>OAuth MCP URL</h2><code id="oauth-url">{escape(oauth_url)}</code>'
+            '<div class="actions"><button type="button" data-copy-url="oauth-url">Copy OAuth URL</button></div>'
+            '<p role="status" id="copy-status"></p></section>'
+            '<dialog id="copy-dialog"><form method="dialog"><label>OAuth URL<textarea id="copy-text" readonly>'
+            '</textarea></label><button>Done</button></form></dialog>'
+        ) if oauth_url else ""
+        return layout("Connect", "connect", (
+            '<h1>Connect an agent</h1><p class="lead">Give each app its own credential. '
+            'For OAuth, sign in from the app first. For bearer access, use a dedicated listener '
+            'and keep its token in that app’s private settings.</p>'
+            f'{endpoint}<p>Open <a href="/dashboard/agents">Agents</a>, choose Edit permissions, '
+            'then set the project, operations and expiry. Retry the connection after approval.</p>'
+        ))
     if not url:
         return layout("Connect", "connect", '<h1>Connect</h1><p>The hosted MCP URL is not configured.</p>')
     configured = request.app.state.mcp_token_file is not None
@@ -411,7 +429,7 @@ def connect_page(request: Request) -> HTMLResponse:
 async def connect_copy(request: Request) -> JSONResponse:
     url = request.app.state.mcp_url
     token_file = request.app.state.mcp_token_file
-    if not url or token_file is None:
+    if not url or token_file is None or (request.app.state.access and request.app.state.access.managed):
         raise HTTPException(503, "MCP credential is not configured")
     parsed = urlsplit(url)
     if request.headers.get("origin") != f"{parsed.scheme}://{parsed.netloc}":
@@ -480,7 +498,7 @@ def create_dashboard(
             Route(link("memory"), memory_detail), Route(link("missions"), missions),
             Route(link("mission"), mission_detail), Route(link("dashboard.css"), static_asset),
             Route(link("connect.js"), static_asset), Route(link("connect"), connect_page),
-            Route(link("agents"), agents), Route(link("agents/revoke"), revoke_access, methods=["POST"]),
+            Route(link("agents"), agents), Route(link("agents/{operation}"), change_access, methods=["POST"]),
             Route(link("connect/copy"), connect_copy, methods=["POST"]),
         ],
         lifespan=lifespan,

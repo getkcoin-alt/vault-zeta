@@ -4,11 +4,14 @@ import hashlib
 import json
 import os
 import re
+import secrets
+import stat
 import tempfile
 import time
 from pathlib import Path
 
 from .agent_policy import audit
+from .permissions import Approval, Caller, WRITER, describe
 
 KEY = re.compile(r"(oauth|token)-[a-f0-9]{64}")
 
@@ -17,14 +20,22 @@ def token_key(digest: str) -> str:
     return "token-" + hashlib.sha256(("vault-zeta:token:" + digest).encode()).hexdigest()
 
 
-def publish(path: Path, data: dict):
+def publish(path: Path, data: dict, *, durable=False):
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
         temp = Path(output.name)
         try:
             output.write(json.dumps(data).encode())
             output.flush()
             os.fchmod(output.fileno(), 0o640)
+            if durable:
+                os.fsync(output.fileno())
             os.replace(temp, path)
+            if durable:
+                fd = os.open(path.parent, os.O_DIRECTORY | os.O_RDONLY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
         finally:
             temp.unlink(missing_ok=True)
 
@@ -33,6 +44,8 @@ class AccessDirectory:
     @classmethod
     def configured(cls):
         path = os.environ.get("VAULT_ZETA_ACCESS_DIR")
+        if path is None and "VAULT_ZETA_REQUIRE_APPROVAL" in os.environ:
+            raise ValueError("Agent approvals require VAULT_ZETA_ACCESS_DIR")
         return None if path is None else cls(Path(path))
 
     def __init__(self, root: Path):
@@ -40,8 +53,19 @@ class AccessDirectory:
             raise ValueError("Configure an absolute, initialized VAULT_ZETA_ACCESS_DIR")
         self.root = root
         self.registration = None
+        self.registered = None
+        self.policies = root / "policies"
+        mode = os.environ.get("VAULT_ZETA_REQUIRE_APPROVAL")
+        self.managed = mode == "1"
+        if mode not in (None, "1") or self.policies.is_symlink() or self.managed != self.policies.is_dir():
+            raise ValueError("Configure VAULT_ZETA_REQUIRE_APPROVAL=1 and an initialized policies directory together")
+        if self.managed and self.policies.stat().st_mode & 0o022:
+            raise ValueError("Only the dashboard owner may write policies")
 
     def register(self, token, policy, scope, pin):
+        project = scope
+        if self.managed and not project:
+            raise ValueError("Shared, unrestricted bearer access is disabled")
         if policy:
             grant = policy.grant
             name = grant.agent
@@ -59,13 +83,33 @@ class AccessDirectory:
                 actions += " + one pinned read"
         slot = hashlib.sha256(name.encode()).hexdigest()
         self.registration = self.root / "agents" / (slot + ".json")
-        publish(self.registration, {
+        self.registered = {
+            "project": project, "mission": grant.mission if policy else None,
+            "pin": pin, "ceiling": sorted(grant.actions if policy else WRITER),
             "key": key, "name": name, "method": "Agent grant" if policy else "Bearer token",
             "permissions": actions, "scope": scope or "Entire vault",
             "expires": int(grant.expires_at.timestamp()) if policy else None,
             "disabled": bool(policy and grant.revoked),
-        })
+        }
+        if self.managed:
+            # Do not let a concurrent listener publish the same credential twice.
+            import fcntl
+
+            fd = os.open(self.root / "agents", os.O_DIRECTORY | os.O_RDONLY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                self._publish_unique(key)
+            finally:
+                os.close(fd)
+        else:
+            publish(self.registration, self.registered)
         return key
+
+    def _publish_unique(self, key):
+        for existing in (self.root / "agents").glob("*.json"):
+            if existing != self.registration and json.loads(existing.read_text())["key"] == key:
+                raise ValueError("Every agent requires a different credential")
+        publish(self.registration, self.registered)
 
     def revoked_at(self, key):
         if not KEY.fullmatch(key):
@@ -86,15 +130,70 @@ class AccessDirectory:
             raise ValueError("Invalid OAuth inventory")
         return rows
 
-    def admit(self, key):
+    def approval(self, row):
+        if self.policies.is_symlink() or self.policies.stat().st_mode & 0o022:
+            raise ValueError("Unsafe policy directory")
+        path = self.policies / row["key"]
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return None
+        with os.fdopen(fd, "rb") as source:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022 or info.st_size > 8192:
+                raise ValueError("Invalid approval file")
+            policy = Approval.model_validate_json(source.read(8193))
+        if policy.binding != row["binding"]:
+            return None  # Changed authority needs a new owner approval.
+        policy.validate_for(row)
+        return policy
+
+    def approve(self, row, actions, project, until):
+        if not self.managed or not isinstance(actions, list) or len(actions) > 6:
+            raise ValueError("Invalid permissions")
+        policy = Approval(binding=row["binding"], revision=secrets.token_hex(16), actions=actions,
+                          project=project, until=until)
+        policy.validate_for(row)
+        now = time.time()
+        if not now < until <= now + 365 * 86400:
+            raise ValueError("Choose a future deadline within one year")
+        publish(self.policies / row["key"], policy.model_dump(mode="json"), durable=True)
+        audit("agent_approved", principal="owner", agent=row["principal"], actions=sorted(policy.actions),
+              project=project, until=until)
+
+    def admit(self, key, request=None, *, write_scope=None):
         try:
             if not isinstance(key, str) or self.revoked_at(key) is not None:
                 return False
             if key.startswith("oauth-"):
-                if not any(row["key"] == key and row["expires"] > time.time() for row in self.oauth_rows()):
+                matches = [r for r in self.oauth_rows() if r["key"] == key]
+                if len(matches) != 1 or matches[0]["expires"] <= time.time():
                     return False
-            elif not self.registration or json.loads(self.registration.read_text())["key"] != key:
-                return False
+                row = matches[0]
+                if self.managed and (row["method"] != "OAuth" or (
+                    not row["read_vault"] if write_scope is None else row["write_scope"] != write_scope
+                )):
+                    return False
+            else:
+                if not self.registration:
+                    return False
+                row = json.loads(self.registration.read_text())
+                if row["key"] != key or row != self.registered:
+                    return False
+            if self.managed:
+                describe(row)
+                policy = self.approval(row)
+                if request is None or row.get("disabled"):
+                    return False
+                if not policy or policy.until <= time.time():
+                    request["vault.approval_required"] = True
+                    audit("approval_required", principal=row["principal"])
+                    return False
+                actions = policy.actions
+                if key.startswith("oauth-"):
+                    actions = actions.intersection(WRITER if write_scope else {"memory.read", "mission.read"})
+                request["vault.caller"] = Caller(row["principal"], actions, policy.project,
+                                                 row.get("mission"), policy.until)
             publish(self.root / "activity" / key, {})
             return True
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -115,6 +214,14 @@ class AccessDirectory:
             if key in result:
                 raise ValueError("Duplicate credential in inventory")
             row["revoked"] = self.revoked_at(key)
+            if self.managed:
+                try:
+                    describe(row)
+                    row["approval"] = self.approval(row)
+                except (OSError, KeyError, ValueError, TypeError):
+                    # Broken or pre-upgrade records remain revocable.
+                    row["unavailable"] = True
+                    row["approval"] = None
             try:
                 row["activity"] = int((self.root / "activity" / key).stat().st_mtime)
             except FileNotFoundError:

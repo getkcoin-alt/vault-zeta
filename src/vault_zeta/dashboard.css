@@ -118,3 +118,13 @@ pre { margin: .65rem 0 0; padding: .7rem; border-radius: .35rem; background: var
   .access-list td[data-label]::before { content: attr(data-label); display: block; color: var(--muted); font-size: .78rem; margin: .9rem 0 .14rem }
   .revoke { position: absolute; top: 1rem; right: 1rem }
 }
+
+.edit-access { margin-top: .8rem; min-height: 2.2rem; font-size: .85rem }
+#policy-target { overflow-wrap: anywhere; color: var(--muted) }
+#policy-form { display: grid; gap: .8rem }
+#policy-form fieldset { border: 1px solid var(--edge); border-radius: .5rem; min-width: 0 }
+#policy-actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)) }
+#policy-actions label { display: flex; align-items: center; gap: .5rem }
+#policy-actions input { width: 1.1rem; min-height: 1.1rem; margin: 0 }
+#policy-error { color: #ffa89a; margin: 0 }
+#policy-form small, #policy-project[readonly] { color: var(--muted) }

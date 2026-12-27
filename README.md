@@ -172,6 +172,11 @@ OAuth renewal history. Owners can revoke one grant or token at a time. This is
 opt-in and requires coordinated configuration on the issuer, MCP listeners and
 dashboard. See [Agent access and rollback](docs/security/agent-access.md).
 
+For individual identities and owner approval of each credential, see
+[Individual agent access](docs/security/individual-agents.md). This optional
+mode restricts operations, projects and expiry at the MCP server. It disables
+shared bearer access and requires coordinated deployment.
+
 The dashboard browses the existing SQLite vault through a read-only connection. It
 shows memory search and correction history alongside mission snapshots, tasks, and
 events. It uses a dedicated owner password and runs on loopback. For remote access,

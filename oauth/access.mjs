@@ -45,6 +45,7 @@ export function accessDirectory(root, db, reader, writer, memoryScope) {
       const name = ({ 'chatgpt.com': 'ChatGPT', 'claude.ai': 'Claude' })[host] || host;
       rows.push({
         key: key(grant.id), name, method: 'OAuth', issued: grant.issued,
+        read_vault: Boolean(read), write_scope: write ? memoryScope : null,
         permissions: [read && 'Read memories and missions', write && 'Read, create, update'].filter(Boolean).join(' + '),
         scope: [read && 'Entire vault', write && memoryScope].filter(Boolean).join(' + '),
         expires: grant.expires_at, renewed: grant.renewed,
