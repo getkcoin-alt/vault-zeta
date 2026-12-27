@@ -12,7 +12,7 @@ from test_agent_dashboard import HEADERS, LOGIN, ORIGIN, REVOKE, confirmation, i
 from test_agent_permissions import approve, settings
 from test_foundation import client, call
 from test_mcp_http_auth import running_server
-from vault_zeta import VaultZetaStore
+from vault_zeta import VaultZetaStore, history
 from vault_zeta.dashboard import create_dashboard
 
 
@@ -31,6 +31,10 @@ def main():
     scope = fixture["vaultScope"]
     name, token = fixture["name"], fixture["token"]
     initial = fixture["stage"] == "approve"
+    logs = root / "history"
+    if not logs.is_dir():
+        history.initialize(logs)
+    os.environ["VAULT_ZETA_HISTORY_DIR"] = str(logs)
 
     async def recall(port, principal):
         async with client(port, token) as session:
@@ -60,6 +64,7 @@ def main():
             asyncio.run(recall(port, config["principal"]))
             if initial:
                 return
+            assert "OAuth renewal observed" in owner.get("/dashboard/agents").text
             data = confirmation(owner, name)
             assert owner.post(REVOKE, headers=HEADERS, json=data).status_code == 200
             assert initialize(port, fixture["token"]) == 401

@@ -205,10 +205,17 @@ class _VaultMCP(FastMCP):
             from mcp.server.mcpserver.exceptions import ToolError
 
             caller = current.get()
-            if not caller or name not in self.tool_names or not caller.permits(name):
+            permitted = caller and name in self.tool_names and caller.permits(name)
+            if caller:
+                try:
+                    caller.note("Tool requested" if permitted else "Permission denied",
+                                name if name in self.tool_names else "unregistered")
+                except OSError:
+                    raise ToolError("Access history unavailable. Retry later.") from None
+            if not permitted:
                 audit("tool_denied", principal=caller.principal if caller else None,
                       tool=name if name in self.tool_names else "unregistered")
-                raise ToolError("Permission denied")
+                raise ToolError("Permission denied. Check this connection’s actions and approval deadline in Agents.")
             audit("tool_dispatched", principal=caller.principal, tool=name)
         elif self.agent_policy is not None and name not in self.tool_names:
             audit("tool_denied", principal="agent/" + self.agent_policy.grant.agent,

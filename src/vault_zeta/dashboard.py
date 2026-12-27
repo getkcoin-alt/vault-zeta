@@ -7,6 +7,8 @@ import base64
 import hashlib
 import hmac
 import json
+import os
+import time
 import secrets
 from contextlib import asynccontextmanager
 from html import escape
@@ -23,7 +25,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .access import AccessDirectory, token_key
 from .agent_policy import configure_audit
-from .agents_view import agents_content, change_access
+from .agents_view import agents_content, change_access, expiry_panel, inventory, stamp
 from .models import MemoryRecord
 from .store import VaultZetaStore
 
@@ -133,6 +135,30 @@ def memories_list(memories: list[MemoryRecord], empty: str) -> str:
     ) + "</ul>"
 
 
+def status_panels(state):
+    html = ""
+    if state.access and state.access.managed:
+        try:
+            html += expiry_panel(inventory(state), int(time.time()), overview=True)
+        except HTTPException:
+            html += '<p class="off">Access deadlines unavailable. Check Agents.</p>'
+    if state.recovery_status:
+        try:
+            receipt = json.loads(state.recovery_status.read_bytes()[:4096])
+            snapshot, checked = receipt["snapshot_at"], receipt["verified_at"]
+            if (receipt["ok"] is not True or type(snapshot) is not int or type(checked) is not int
+                    or not 0 < snapshot <= checked <= time.time() + 60):
+                raise ValueError
+            stale = time.time() - snapshot > 26 * 3600 or time.time() - checked > 26 * 3600
+            badge = '<span class="warn">Overdue</span>' if stale else '<span class="good">Verified</span>'
+            detail = f'Encrypted snapshot from {stamp(snapshot)} · remote restore checked {stamp(checked)}'
+        except (KeyError, OSError, ValueError, TypeError, OverflowError):
+            badge, detail = '<span class="off">Check required</span>', 'No current successful recovery receipt.'
+        html += (f'<section class="panel notices"><h2>Off-server recovery · {badge}</h2>'
+                 f'<p class="summary">{detail}</p></section>')
+    return html
+
+
 def overview(request: Request) -> HTMLResponse:
     store = request.app.state.store
     with store._lock:
@@ -147,7 +173,7 @@ def overview(request: Request) -> HTMLResponse:
     return layout("Overview", "", (
         '<h1>Vault overview</h1>'
         '<p class="lead">Review what agents have saved and where their work can resume.</p>'
-        f'<dl class="metrics">{counts}</dl><div class="panels">'
+        f'<dl class="metrics">{counts}</dl>{status_panels(request.app.state)}<div class="panels">'
         f'<section class="panel"><h2>Memories</h2>{memories_list(store.search("", limit=5), "No memories saved yet.")}'
         f'<a class="panel-link" href="{link("memories")}">Browse memories →</a></section>'
         f'<section class="panel"><h2>Mission activity</h2>{missions_list(mission_rows(store, limit=5))}'
@@ -344,9 +370,12 @@ def connect_page(request: Request) -> HTMLResponse:
     if request.app.state.access and request.app.state.access.managed:
         oauth_url = request.app.state.mcp_oauth_url
         endpoint = (
-            f'<section class="panel endpoint"><h2>OAuth MCP URL</h2><code id="oauth-url">{escape(oauth_url)}</code>'
-            '<div class="actions"><button type="button" data-copy-url="oauth-url">Copy OAuth URL</button></div>'
-            '<p role="status" id="copy-status"></p></section>'
+            f'<section class="panel endpoint"><h2>Reader · OAuth MCP URL</h2><code id="oauth-url">{escape(oauth_url)}</code>'
+            '<div class="actions"><button type="button" data-copy-url="oauth-url">Copy OAuth URL</button>'
+            '<button class="secondary" data-prompt="check">Copy access check</button></div>'
+            '<template id="prompt-check">Call agent_identity on the selected Vault Zeta connection. '
+            'Return only the project, permitted actions and expiry. Do not change anything. '
+            'If unavailable, report the error.</template><p role="status" id="copy-status"></p></section>'
             '<dialog id="copy-dialog"><form method="dialog"><label>OAuth URL<textarea id="copy-text" readonly>'
             '</textarea></label><button>Done</button></form></dialog>'
         ) if oauth_url else ""
@@ -354,6 +383,18 @@ def connect_page(request: Request) -> HTMLResponse:
             '<h1>Connect an agent</h1><p class="lead">Give each app its own credential. '
             'For OAuth, sign in from the app first. For bearer access, use a dedicated listener '
             'and keep its token in that app’s private settings.</p>'
+            '<div class="panels connector-guide"><section class="panel"><h2>Find knowledge across projects</h2>'
+            '<p class="summary">Select the reader. In ChatGPT, tag <strong>@Vault Zeta</strong> explicitly. '
+            'A project restriction on this reader still applies. Only approved reads are available.</p></section>'
+            '<section class="panel"><h2>Save or update project memory</h2>'
+            '<p class="summary">Choose the project connector, such as Vault Zeta Phase 1 Production '
+            'for <code>production/phase-1</code>. Keep test data on the staging connector.</p></section></div>'
+            '<section class="panel"><h2>Which connection is active?</h2><p class="summary">'
+            'Ask the app to call <code>agent_identity</code> and report the project, actions and deadline. '
+            'A <code>forbidden_scope</code> response means the project is outside this grant. '
+            'Select a matching connector. Signing in again cannot widen its scope.</p>'
+            '<p class="summary">If owner approval has expired, review it in Agents. If OAuth consent '
+            'has expired, sign in through the app and approve the new grant.</p></section>'
             f'{endpoint}<p>Open <a href="/dashboard/agents">Agents</a>, choose Edit permissions, '
             'then set the project, operations and expiry. Retry the connection after approval.</p>'
         ))
@@ -485,7 +526,7 @@ def create_dashboard(
         return RedirectResponse(link(""), headers=SECURITY_HEADERS)
 
     def agents(request: Request) -> HTMLResponse:
-        return layout("Agent access", "agents", agents_content(request.app.state))
+        return layout("Agent access", "agents", agents_content(request.app.state, request.query_params.get("ref")))
 
     def static_asset(request: Request) -> Response:
         name = request.url.path.rsplit("/", 1)[-1]
@@ -508,6 +549,10 @@ def create_dashboard(
     if app.state.access and not (mcp_url or mcp_oauth_url):
         raise ValueError("Agent access requires a configured public MCP URL for origin checks")
     app.state.confirmation_key = secrets.token_bytes(32)
+    path_setting = os.environ.get("VAULT_ZETA_RECOVERY_STATUS")
+    app.state.recovery_status = Path(path_setting) if path_setting else None
+    if app.state.recovery_status and not app.state.recovery_status.is_absolute():
+        raise ValueError("Configure an absolute recovery status file")
     app.state.mcp_url = mcp_url
     app.state.mcp_token_file = mcp_token_file
     app.state.mcp_oauth_url = mcp_oauth_url

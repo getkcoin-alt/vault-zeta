@@ -128,3 +128,12 @@ pre { margin: .65rem 0 0; padding: .7rem; border-radius: .35rem; background: var
 #policy-actions input { width: 1.1rem; min-height: 1.1rem; margin: 0 }
 #policy-error { color: #ffa89a; margin: 0 }
 #policy-form small, #policy-project[readonly] { color: var(--muted) }
+
+.notices, .connector-guide { margin-block: 1.2rem }
+.notices li { font-size: .94rem }
+.notices + .panels { margin-top: 1rem }
+.access-list tr:target { background: #293327; outline: 1px solid var(--accent); outline-offset: -1px }
+.access-list .panel-link { margin-top: .45rem; font-size: .85rem }
+#history ol { max-height: 32rem; overflow: auto }
+#history:target { border-color: var(--accent) }
+#policy-form fieldset:disabled { color: var(--muted) }

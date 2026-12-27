@@ -97,6 +97,7 @@ if (policyDialog) {
   const until = field("until");
   const timeValue = ms => new Date(ms - new Date(ms).getTimezoneOffset() * 60000).toISOString().slice(0, 19);
   let policy;
+  let extending;
 
   function checkProject() {
     const pin = field("actions").querySelector('[value="memory.pin"]');
@@ -114,8 +115,12 @@ if (policyDialog) {
   project.addEventListener("input", checkProject);
   field("actions").addEventListener("change", checkProject);
   for (const button of document.querySelectorAll("[data-policy]")) {
-    button.addEventListener("click", () => {
+    const open = renew => {
       policy = JSON.parse(button.dataset.policy);
+      extending = renew;
+      field("heading").textContent = renew ? "Extend approval" : "Edit permissions";
+      save.textContent = renew ? "Confirm extension" : "Save permissions";
+      field("form").querySelector("fieldset").disabled = renew;
       const name = button.closest("tr").querySelector("strong").textContent;
       field("target").textContent = [name, policy.principal, policy.scope].join(" · ");
       field("actions").replaceChildren();
@@ -129,30 +134,35 @@ if (policyDialog) {
         field("actions").append(label);
       }
       project.value = policy.project || "";
-      project.readOnly = Boolean(policy.fixed);
+      project.readOnly = renew || Boolean(policy.fixed);
       field("note").textContent = policy.pin ? "memory.pin also permits one exact record outside the project. It requires memory.read." :
         policy.fixed ? "Only the operator can change this project." :
         "Leave blank for all projects. An exact project excludes vault-wide history, entities and missions.";
+      if (renew) field("note").textContent = "Only the deadline changes. The consent or credential lifetime still applies.";
       checkProject();
       const now = Date.now();
       const max = Math.min((policy.expires || Infinity) * 1000, now + 365 * 86400000);
-      until.min = timeValue(now + 1000);
+      until.min = timeValue((renew ? Math.max(now, policy.until * 1000) : now) + 1000);
       until.max = timeValue(max);
-      until.value = timeValue(policy.until ? policy.until * 1000 : Math.min(max, now + 86400000));
+      const initial = renew ? policy.until * 1000 + 7 * 86400000 : policy.until * 1000 || now + 86400000;
+      until.value = timeValue(Math.min(initial, max));
       field("error").textContent = "";
       policyDialog.showModal();
-    });
+    };
+    button.addEventListener("click", () => open(false));
+    button.closest("tr").querySelector("[data-renew]")?.addEventListener("click", () => open(true));
   }
   cancel.addEventListener("click", () => policyDialog.close());
   policyDialog.addEventListener("cancel", event => { if (save.disabled) event.preventDefault(); });
   field("form").addEventListener("submit", async event => {
     event.preventDefault();
     const actions = Array.from(field("actions").querySelectorAll(":checked"), i => i.value);
-    const body = {confirm: policy.confirm, actions, project: project.value || null,
-                  until: Math.floor(new Date(until.value).getTime() / 1000)};
+    const end = Math.floor(new Date(until.value).getTime() / 1000);
+    const body = extending ? {confirm: policy.renew, until: end}
+      : {confirm: policy.confirm, actions, project: project.value || null, until: end};
     save.disabled = cancel.disabled = true;
     try {
-      const result = await fetch("/dashboard/agents/permissions", {
+      const result = await fetch(extending ? "/dashboard/agents/renew" : "/dashboard/agents/permissions", {
         method: "POST", credentials: "same-origin", headers: {"Content-Type": "application/json"},
         body: JSON.stringify(body),
       });

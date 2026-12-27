@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>io.vault-zeta.recovery</string>
+  <key>RunAtLoad</key><true/>
+  <key>StartInterval</key><integer>43200</integer>
+  <key>ProcessType</key><string>Background</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/ABS/venv/bin/python</string><string>/ABS/release/ops/offsite.py</string>
+    <string>pull</string><string>--vault</string><string>staging</string>
+    <string>--host</string><string>vault-zeta-export</string>
+    <string>--exporter</string><string>/usr/local/libexec/vault-zeta/export</string>
+    <string>--key</string><string>/ABS/keys/staging.key</string>
+    <string>--directory</string><string>/ABS/archives</string>
+  </array>
+  <key>StandardOutPath</key><string>/ABS/logs/recovery.log</string>
+  <key>StandardErrorPath</key><string>/ABS/logs/recovery-errors.log</string>
+</dict>
+</plist>

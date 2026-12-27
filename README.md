@@ -177,6 +177,11 @@ For individual identities and owner approval of each credential, see
 mode restricts operations, projects and expiry at the MCP server. It disables
 shared bearer access and requires coordinated deployment.
 
+Managed access adds 7-day, 3-day and 24-hour dashboard warnings. An owner can
+extend a current approval without editing its permissions. See the
+[access history and off-server recovery runbook](docs/security/access-recovery.md)
+for the separate audit stores, encrypted pull job, restore drills and rollback.
+
 The dashboard browses the existing SQLite vault through a read-only connection. It
 shows memory search and correction history alongside mission snapshots, tasks, and
 events. It uses a dedicated owner password and runs on loopback. For remote access,
