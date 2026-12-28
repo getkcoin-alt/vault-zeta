@@ -137,7 +137,10 @@ class VaultIntelligence:
     def scope(self, scope: str | None) -> str | None:
         if self.allowed_scope is not None:
             if scope is not None and scope != self.allowed_scope:
-                raise OperationError("forbidden_scope", "The requested scope is outside this server's grant.")
+                if caller := current.get():
+                    caller.note("Scope denied")
+                raise OperationError("forbidden_scope", "The requested scope is outside this server's grant. "
+                                     "Select the reader for cross-project recall or check agent_identity.")
             return self.allowed_scope
         if scope is not None and (not scope.strip() or scope != scope.strip() or len(scope) > 200):
             raise ValueError(

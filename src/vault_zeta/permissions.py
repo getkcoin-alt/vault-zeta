@@ -5,11 +5,13 @@ import json
 import time
 from contextvars import ContextVar
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from .agent_policy import TOOL_ACTION, Action, Label
+from .history import record
 
 # Extra tools are available only on specific existing listeners. Registration is
 # still an upper bound. Unknown tools never become available automatically.
@@ -78,6 +80,11 @@ class Caller:
     project: str | None
     mission: str | None
     until: int
+    history: Path | None
+    reference: str
+
+    def note(self, event, tool=""):
+        record(self.history, "listener", self.reference, event, tool)
 
     def permits(self, name):
         if time.time() >= self.until:

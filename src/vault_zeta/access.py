@@ -10,6 +10,7 @@ import tempfile
 import time
 from pathlib import Path
 
+from . import history
 from .agent_policy import audit
 from .permissions import Approval, Caller, WRITER, describe
 
@@ -57,6 +58,9 @@ class AccessDirectory:
         self.policies = root / "policies"
         mode = os.environ.get("VAULT_ZETA_REQUIRE_APPROVAL")
         self.managed = mode == "1"
+        self.history = history.configured()
+        if self.history and not self.managed:
+            raise ValueError("Access history requires managed credentials")
         if mode not in (None, "1") or self.policies.is_symlink() or self.managed != self.policies.is_dir():
             raise ValueError("Configure VAULT_ZETA_REQUIRE_APPROVAL=1 and an initialized policies directory together")
         if self.managed and self.policies.stat().st_mode & 0o022:
@@ -148,7 +152,7 @@ class AccessDirectory:
         policy.validate_for(row)
         return policy
 
-    def approve(self, row, actions, project, until):
+    def approve(self, row, actions, project, until, *, renewal=False):
         if not self.managed or not isinstance(actions, list) or len(actions) > 6:
             raise ValueError("Invalid permissions")
         policy = Approval(binding=row["binding"], revision=secrets.token_hex(16), actions=actions,
@@ -157,13 +161,20 @@ class AccessDirectory:
         now = time.time()
         if not now < until <= now + 365 * 86400:
             raise ValueError("Choose a future deadline within one year")
+        summary = f"{', '.join(sorted(policy.actions)) or 'identity only'} · {project or 'all projects'}"
+        detail = f"{summary} · until {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(until))}"
+        history.record(self.history, "owner", row["key"], "Renewal requested" if renewal else "Edit requested", detail)
         publish(self.policies / row["key"], policy.model_dump(mode="json"), durable=True)
         audit("agent_approved", principal="owner", agent=row["principal"], actions=sorted(policy.actions),
               project=project, until=until)
+        history.record(self.history, "owner", row["key"], "Approval renewed" if renewal else "Permissions saved", detail)
 
     def admit(self, key, request=None, *, write_scope=None):
         try:
-            if not isinstance(key, str) or self.revoked_at(key) is not None:
+            if not isinstance(key, str):
+                return False
+            if self.revoked_at(key) is not None:
+                history.record(self.history, "listener", key, "Revoked request")
                 return False
             if key.startswith("oauth-"):
                 matches = [r for r in self.oauth_rows() if r["key"] == key]
@@ -185,15 +196,21 @@ class AccessDirectory:
                 policy = self.approval(row)
                 if request is None or row.get("disabled"):
                     return False
+                if self.history and key.startswith("oauth-") and row.get("renewed"):
+                    stamp = int(row["renewed"])
+                    if 0 < stamp <= time.time() + 60:
+                        history.record(self.history, "listener", key, "OAuth renewal observed",
+                                       time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(stamp)))
                 if not policy or policy.until <= time.time():
                     request["vault.approval_required"] = True
+                    history.record(self.history, "listener", key, "Approval expired" if policy else "Approval required")
                     audit("approval_required", principal=row["principal"])
                     return False
                 actions = policy.actions
                 if key.startswith("oauth-"):
                     actions = actions.intersection(WRITER if write_scope else {"memory.read", "mission.read"})
                 request["vault.caller"] = Caller(row["principal"], actions, policy.project,
-                                                 row.get("mission"), policy.until)
+                                                 row.get("mission"), policy.until, self.history, key[-16:])
             publish(self.root / "activity" / key, {})
             return True
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -243,4 +260,9 @@ class AccessDirectory:
         except FileExistsError:
             return False
         audit("access_revoked", principal="owner", connection=key[-8:])
+        try:
+            history.record(self.history, "owner", key, "Revoked")
+        except OSError:
+            # A durable denial always takes precedence over optional history.
+            pass
         return True

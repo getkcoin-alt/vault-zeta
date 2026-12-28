@@ -2,6 +2,7 @@
 
 import hmac
 import json
+import sqlite3
 import time
 from datetime import UTC, datetime
 from html import escape
@@ -9,6 +10,8 @@ from urllib.parse import urlsplit
 
 from starlette.exceptions import HTTPException
 from starlette.responses import JSONResponse
+
+from . import history
 
 
 def stamp(value):
@@ -36,6 +39,88 @@ def inventory(state):
 
 def inactive(row, now):
     return bool(row["revoked"] or row.get("disabled") or (row.get("expires") and row["expires"] <= now))
+
+
+def deadline(row, now):
+    """Show only the first actionable deadline. Token rotation is independent of consent."""
+    if row["revoked"] or row.get("disabled") or row.get("unavailable"):
+        return None
+    approval = row.get("approval")
+    ends = row.get("expires")
+    oauth = row["method"] == "OAuth"
+    if ends and (not approval or ends <= approval.until):
+        label = "Consent" if oauth else "Credential"
+        advice = "Sign in again and approve the new grant." if oauth else "Issue a replacement credential."
+    elif approval:
+        ends, label, advice = approval.until, "Approval", "Review the deadline in Agents."
+    else:
+        return None
+    if oauth and approval and row.get("renew") and now < row["renew"] < ends:
+        ends, label, advice = row["renew"], "Renewal window", "Check token renewal before signing in again."
+    remaining = ends - now
+    if remaining > 7 * 86400:
+        return None
+    if remaining <= 0:
+        return ends, f"{label} expired", advice
+    window = "24 hours" if remaining <= 86400 else "3 days" if remaining <= 3 * 86400 else "7 days"
+    return ends, f"{label} ends within {window}", advice
+
+
+def connector(row):
+    if row["method"] != "OAuth":
+        return "Dedicated credential"
+    if row.get("write_scope"):
+        return "Project connector"
+    return "Reader"
+
+
+def expiry_panel(rows, now, *, overview=False):
+    due = [(notice, row) for row in rows if (notice := deadline(row, now))]
+    if not due:
+        return ""
+    due.sort(key=lambda item: item[0][0])
+    items = ""
+    for (ends, title, hint), row in due[:3] if overview else due:
+        anchor = "/dashboard/agents" if overview else ""
+        items += (
+            f'<li><a href="{anchor}#access-{row["key"][-16:]}">{escape(row["name"])} · '
+            f'{connector(row)} · {row["key"][-8:]}</a> — {title}'
+            f'<span>{stamp(ends)} · {hint}</span></li>'
+        )
+    more = '<a class="panel-link" href="/dashboard/agents">Review all access →</a>' if overview else ""
+    return (f'<section class="panel notices"><h2 class="warn">Access deadlines ({len(due)})</h2>'
+            f'<ul class="records">{items}</ul>{more}</section>')
+
+
+def history_panel(state, rows, ref):
+    if not state.access.history:
+        return ""
+    try:
+        events, alerts = history.recent(state.access.history, ref)
+    except ValueError as exc:
+        raise HTTPException(400, "Invalid connection reference") from exc
+    except (OSError, sqlite3.Error):
+        return '<p role="alert" class="off">Access history unavailable. Check audit storage.</p>'
+    names = {r["key"][-16:]: escape(r["name"]) for r in rows}
+
+    def label(key):
+        return f'{names.get(key, "Previous credential")} · {escape(key[-8:])}'
+
+    warnings = "".join(
+        f'<p class="warn">{label(key)} · {n} denied requests in 10 minutes. Check connector and permissions.</p>'
+        for key, n in alerts
+    )
+    items = "".join(
+        f'<li>{escape(event)} · {label(key)}<span>{stamp(at)} · {role} · {escape(detail)}</span></li>'
+        for at, _, role, key, event, detail in events
+    )
+    title = "Recent access" if not ref else "History for " + label(ref)
+    reset = '<a href="/dashboard/agents#history">All credentials</a>' if ref else ""
+    return (
+        f'<section id="history" class="panel notices"><h2>{title}</h2>{reset}{warnings}'
+        '<p class="access-note">Latest 50 events. A tool request shows dispatch. Its result may still fail.</p>'
+        f'<ol class="records">{items or "<li>No events yet.</li>"}</ol></section>'
+    )
 
 
 def permission_settings(state, row, now):
@@ -66,6 +151,10 @@ def permission_settings(state, row, now):
         "actions": sorted(approval.actions) if approval else [],
         "until": approval.until if approval and approval.until > now else None,
     }
+    if (approval and now < approval.until < now + 365 * 86400
+            and (not row["expires"] or approval.until < row["expires"])):
+        settings["renew"] = confirmation(state, row, "renew")
+        detail += '<button class="secondary edit-access" data-renew>Extend approval</button>'
     return detail + (
         f'<button class="secondary edit-access" data-policy="{escape(json.dumps(settings))}" '
         f'aria-label="Edit {escape(row["name"])} permissions">Edit permissions</button>'
@@ -137,8 +226,11 @@ def render_row(state, row, now):
     reference = escape(row["key"][-8:])
     permissions = (permission_settings(state, row, now) if state.access.managed
                    else f'{escape(row["permissions"])}<small>{escape(row["scope"])}</small>')
+    trail = (f'<a class="panel-link" href="/dashboard/agents?ref={row["key"][-16:]}#history">History</a>'
+             if state.access.history else "")
+    kind = f"<small>{connector(row)}</small>" if state.access.managed else ""
     return (
-        f'<tr><th scope="row"><strong>{name}</strong><small>{method} · {reference}</small>{issued}</th>'
+        f'<tr id="access-{row["key"][-16:]}"><th scope="row"><strong>{name}</strong><small>{method} · {reference}</small>{kind}{issued}{trail}</th>'
         f'<td data-label="Permissions">{permissions}</td>'
         f'<td data-label="Last activity">{activity}</td>'
         f'<td data-label="Renewal"><span class="state {tone}">{status}</span><small>{detail}</small></td>'
@@ -146,7 +238,7 @@ def render_row(state, row, now):
     )
 
 
-def agents_content(state):
+def agents_content(state, ref=None):
     intro = ('<h1>Agent access</h1><p class="lead">Review permissions and manage the credentials that connect '
              'AI apps to this vault.</p>')
     if not state.access:
@@ -156,6 +248,10 @@ def agents_content(state):
         intro += ('<p class="access-note">New connections require your approval. Changes apply to the next '
                   'request. OAuth renewal cannot extend an approval.</p>' + POLICY_DIALOG)
     rows = inventory(state)
+    if state.access.managed:
+        intro += expiry_panel(rows, now) + '<p class="access-note"><a href="/dashboard/connect">Choose the right connector →</a></p>'
+    if state.access.history:
+        intro += '<a class="panel-link" href="#history">Review access history ↓</a>'
     rows.sort(key=lambda r: (inactive(r, now), -(r["activity"] or 0), r["name"]))
     count = sum(not inactive(row, now) for row in rows)
     totals = f"{count} unrevoked · {len(rows) - count} inactive"
@@ -180,6 +276,7 @@ def agents_content(state):
         '<p class="summary" id="revoke-target"></p><p class="summary" id="revoke-impact"></p>'
         '<p role="alert" id="revoke-error"></p><div class="actions"><button class="secondary" id="cancel" '
         'autofocus>Cancel</button><button id="confirm-revoke">Revoke access</button></div></dialog>'
+        + history_panel(state, rows, ref)
     )
 
 
@@ -200,14 +297,24 @@ async def change_access(request):
     if not isinstance(code, str) or not code.isascii() or len(code) != 64:
         raise HTTPException(400, "Confirmation required")
     purpose = request.path_params["operation"]
-    if purpose not in ("permissions", "revoke"):
+    if purpose not in ("permissions", "revoke", "renew"):
         raise HTTPException(404)
-    if purpose == "permissions" and not state.access.managed:
+    if purpose != "revoke" and not state.access.managed:
         raise HTTPException(403, "Managed access is off")
     # Single dashboard worker. No await between checking the revision and atomic replacement.
     for row in inventory(state):
         if hmac.compare_digest(confirmation(state, row, purpose), code) and not inactive(row, time.time()):
             try:
+                if purpose == "renew":
+                    existing = row.get("approval")
+                    if not existing or existing.until <= time.time():
+                        raise HTTPException(409, "Review expired permissions before granting access again.")
+                    if (set(payload) != {"confirm", "until"} or type(payload["until"]) is not int
+                            or payload["until"] <= existing.until):
+                        raise ValueError("Deadline must increase")
+                    state.access.approve(row, sorted(existing.actions), existing.project,
+                                         payload["until"], renewal=True)
+                    return JSONResponse({"saved": True}, headers={"Cache-Control": "no-store"})
                 if purpose == "permissions":
                     if row.get("unavailable") or set(payload) != {"confirm", "actions", "project", "until"}:
                         raise ValueError("Invalid fields")
@@ -218,5 +325,5 @@ async def change_access(request):
             except ValueError as exc:
                 raise HTTPException(400, "Invalid project, permissions or expiry") from exc
             except OSError as exc:
-                raise HTTPException(503, "Could not update access") from exc
+                raise HTTPException(503, "Update unconfirmed. Refresh and check the current permissions.") from exc
     raise HTTPException(409, "Connection changed. Refresh the list.")
