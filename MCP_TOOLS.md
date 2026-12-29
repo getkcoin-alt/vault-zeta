@@ -27,6 +27,17 @@ Mission snapshots must be JSON objects containing finite numbers wherever numeri
 
 The default owner profile includes destructive recovery operations. Scope-bound bearer and OAuth writer tools include retrieval, validation, storage, batches, and version updates. Read-only OAuth clients retain search, explain, context, list, entity memories, lineage, mission load, task/event list, and mission replay.
 
+## Optional credential discovery
+
+With [credential usage sharing](docs/security/credentials.md) enabled, a managed
+project reader can call `credential_hints()` without arguments. It returns
+`ok`, `grants_use: false` and `credentials`, a list of entries containing
+`id`, `expires` (Unix seconds) and `target` (project, service, environment, kind,
+destination and purpose). Only explicitly shared, unexpired entries for the
+current approval are visible. An unreadable catalog returns
+`credential_hints_unavailable`. There is no MCP operation for storing, resolving
+or using passwords or keys. The default owner tool schema is unchanged.
+
 ## Foundation contracts
 
 A named listener exposes `agent_identity` with the configured agent, scope, optional mission, action set and UTC-aware expiry. Discover its actual tools through MCP tools/list. The [permission matrix](docs/security/named-agent-operations.md) lists the contract per action. Default owner and existing OAuth clients retain their original authentication methods.

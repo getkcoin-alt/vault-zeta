@@ -137,3 +137,23 @@ pre { margin: .65rem 0 0; padding: .7rem; border-radius: .35rem; background: var
 #history ol { max-height: 32rem; overflow: auto }
 #history:target { border-color: var(--accent) }
 #policy-form fieldset:disabled { color: var(--muted) }
+
+.credential-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .85rem }
+.credential-search { margin: 1.7rem 0 1.2rem; max-width: 34rem }
+.credential-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 1rem }
+.credential-form label { min-width: 0; margin-top: .75rem }
+.credential-form .check { padding-top: 0 }
+.credential-form select { min-height: 2.65rem; font: inherit; color: var(--ink); padding: .5rem;
+  background: var(--surface); border: 1px solid var(--edge); border-radius: .4rem }
+.credential-form [role=alert]:not(:empty) { margin-top: .75rem }
+#credential-list { align-items: start }
+.credential-card { overflow-wrap: anywhere }
+.credential-card .summary { font-size: .92rem }
+.credential-card .credential-use { margin-top: 1.1rem }
+.credential-card code { color: var(--accent) }
+.credential-card details { margin-top: .8rem; padding-top: .65rem; border-top: 1px solid var(--edge) }
+.credential-card summary { cursor: pointer; font-weight: 600 }
+.credential-card:target { border-color: var(--accent) }
+@media (max-width: 520px) {
+  .credential-fields, .credential-card .facts { grid-template-columns: 1fr }
+}
