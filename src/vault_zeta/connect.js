@@ -174,3 +174,73 @@ if (policyDialog) {
     }
   });
 }
+
+const credentialDialog = document.getElementById("credential-dialog");
+if (credentialDialog) {
+  const search = document.getElementById("credential-search");
+  const cards = Array.from(document.querySelectorAll(".credential-card"));
+  document.getElementById("new-credential").addEventListener("click", () => credentialDialog.showModal());
+  document.getElementById("cancel-credential").addEventListener("click", () => credentialDialog.close());
+  credentialDialog.addEventListener("close", () => credentialDialog.querySelector("form").reset());
+  search.addEventListener("input", () => {
+    const query = search.value.trim().toLowerCase();
+    for (const card of cards) {
+      card.hidden = !card.textContent.toLowerCase().includes(query);
+    }
+    if (cards.length) document.getElementById("no-credentials").hidden = cards.some(c => !c.hidden);
+  });
+  for (const form of document.querySelectorAll(".credential-form")) {
+    form.closest("details")?.addEventListener("toggle", event => {
+      if (!event.target.open) form.reset();
+    });
+    form.addEventListener("submit", async event => {
+      event.preventDefault();
+      const submit = form.querySelector("button");
+      if (submit.disabled) return;
+      const error = form.querySelector('[role="alert"]');
+      const data = new FormData(form);
+      const body = {
+        ref: form.dataset.ref, revision: Number(form.dataset.version), confirm: form.dataset.confirm,
+      };
+      if (data.has("service")) {
+        body.target = {};
+        for (const field of ["project", "service", "purpose", "kind", "environment", "destination"]) {
+          body.target[field] = data.get(field);
+        }
+      }
+      if (data.has("secret")) {
+        body.material = {account: data.get("account"), secret: data.get("secret")};
+        body.expires = Math.floor(new Date(data.get("expires")).getTime() / 1000);
+        form.elements.secret.value = "";
+        form.elements.account.value = "";
+      }
+      if (form.action.endsWith("/share")) body.share = data.getAll("share");
+      submit.disabled = true;
+      error.textContent = "";
+      try {
+        const result = await fetch(form.action, {
+          method: "POST", credentials: "same-origin", mode: "same-origin", redirect: "error",
+          referrerPolicy: "same-origin", headers: {"Content-Type": "application/json"},
+          body: JSON.stringify(body),
+        });
+        if (result.status === 409) {
+          error.textContent = form.action.endsWith("/share")
+            ? "The credential or an agent approval changed or expired. Refresh and review eligible readers."
+            : data.has("service") ? "This use is already registered. Refresh and rotate the existing credential."
+            : "This credential changed. Refresh before trying again.";
+          return;
+        }
+        if (result.status === 400) {
+          error.textContent = "Check the labels, future expiry and exact HTTPS URL. Use a lowercase domain, plain path and no query parameters. Re-enter the private fields.";
+          return;
+        }
+        if (!result.ok || !(await result.json()).saved) throw new Error();
+        location.reload();
+      } catch {
+        error.textContent = "Save unconfirmed. Refresh and check the entry before trying again.";
+      } finally {
+        submit.disabled = false;
+      }
+    });
+  }
+}

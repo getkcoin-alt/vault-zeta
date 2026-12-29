@@ -23,6 +23,8 @@ from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, R
 from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from . import credential_view
+from .credentials import CredentialVault
 from .access import AccessDirectory, token_key
 from .agent_policy import configure_audit
 from .agents_view import agents_content, change_access, expiry_panel, inventory, stamp
@@ -70,11 +72,15 @@ def link(route: str, **params: str) -> str:
 
 
 def layout(title: str, active: str, content: str, *, status: int = 200) -> HTMLResponse:
-    badge = "Owner" if active == "agents" else "Read-only"
+    badge = "Owner" if active in {"agents", "credentials"} else "Read-only"
+    pages = [("", "Overview"), ("memories", "Memories"), ("missions", "Missions"), ("agents", "Agents")]
+    if os.getenv("VAULT_ZETA_CREDENTIAL_DIR"):
+        pages.append(("credentials", "Credentials"))
+    pages.append(("connect", "Connect"))
     current_page = ' aria-current="page"'
     navigation = "".join(
         f'<a href="{link(route)}"{current_page if route == active else ""}>{label}</a>'
-        for route, label in (("", "Overview"), ("memories", "Memories"), ("missions", "Missions"), ("agents", "Agents"), ("connect", "Connect"))
+        for route, label in pages
     )
     return HTMLResponse(
         f'<!doctype html><html lang="en"><head><meta charset="utf-8">'
@@ -548,6 +554,19 @@ def create_dashboard(
     app.state.access = AccessDirectory.configured()
     if app.state.access and not (mcp_url or mcp_oauth_url):
         raise ValueError("Agent access requires a configured public MCP URL for origin checks")
+    app.state.credentials = CredentialVault.configured()
+    if app.state.credentials:
+        if not (mcp_url or mcp_oauth_url):
+            raise ValueError("Credential management requires a configured HTTPS origin")
+        if app.state.credentials.catalog and not (app.state.access and app.state.access.managed):
+            raise ValueError("Credential hints require managed access")
+        app.state.credentials.entries()  # Do not silently create or replace a missing store.
+
+        def credentials(request: Request) -> HTMLResponse:
+            return layout("Credentials", "credentials", credential_view.content(request.app.state))
+
+        app.add_route(credential_view.PATH, credentials)
+        app.add_route(credential_view.PATH + "/{operation}", credential_view.change, methods=["POST"])
     app.state.confirmation_key = secrets.token_bytes(32)
     path_setting = os.environ.get("VAULT_ZETA_RECOVERY_STATUS")
     app.state.recovery_status = Path(path_setting) if path_setting else None
@@ -576,7 +595,7 @@ def main() -> None:
         args.db, username=args.username, password=args.password_file.read_text().strip(),
         mcp_url=args.mcp_url, mcp_token_file=args.mcp_token_file, mcp_oauth_url=args.mcp_oauth_url,
     )
-    if app.state.access:
+    if app.state.access or app.state.credentials:
         configure_audit()
     uvicorn.run(app, host="127.0.0.1", port=args.port, access_log=False)
 

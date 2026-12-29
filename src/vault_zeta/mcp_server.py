@@ -86,6 +86,7 @@ from mcp.types import ToolAnnotations  # noqa: E402
 from starlette.datastructures import Headers  # noqa: E402
 from starlette.responses import PlainTextResponse  # noqa: E402
 from starlette.types import ASGIApp, Receive, Scope, Send  # noqa: E402
+from vault_zeta import credential_hints as usage  # noqa: E402
 from vault_zeta.access import AccessDirectory  # noqa: E402
 from vault_zeta.permissions import bind_caller, current  # noqa: E402
 from vault_zeta.agent_policy import AgentPolicy, AgentAccess, TOOL_ACTION, audit, configure_audit  # noqa: E402
@@ -167,17 +168,17 @@ class _VaultMCP(FastMCP):
 
     def add_tool(self, fn, *args: Any, **kwargs: Any):
         name = kwargs.get("name") or (args[0] if args else None) or fn.__name__
-        identity = self.managed and name == "agent_identity"
+        managed_info = self.managed and name in {"agent_identity", "credential_hints"}
         if self.agent_policy is not None:
-            if not self.agent_policy.grant.permits(name):
+            if not managed_info and not self.agent_policy.grant.permits(name):
                 return
-        elif not identity and self._allowed_scope is not None and name not in SCOPED_TOOLS:
+        elif not managed_info and self._allowed_scope is not None and name not in SCOPED_TOOLS:
             return
         if self._oauth is not None:
             writer = self._oauth.write_memory_scope is not None
-            if not identity and not writer and name not in READ_TOOLS:
+            if not managed_info and not writer and name not in READ_TOOLS:
                 return
-            if not identity and writer and name not in SCOPED_TOOLS:
+            if not managed_info and writer and name not in SCOPED_TOOLS:
                 return
             mutates = writer and name in WRITE_TOOLS
             kwargs["meta"] = {
@@ -306,6 +307,8 @@ def create_server(
     allowed_scope: str | None = None, agent_policy: AgentPolicy | None = None,
     read_pin: tuple[str, str] | None = None,
 ) -> FastMCP:
+    if "VAULT_ZETA_CREDENTIAL_KEY_FILE" in os.environ or "VAULT_ZETA_CREDENTIAL_DIR" in os.environ:
+        raise ValueError("Keep private credential settings out of MCP processes")
     if read_pin is not None:
         memory_id, digest = read_pin
         if (http_token is None or allowed_scope is None or oauth is not None or agent_policy is not None
@@ -359,6 +362,17 @@ def create_server(
                     "scope": caller.project, "mission": caller.mission, "actions": sorted(caller.actions),
                     "expires_at": datetime.fromtimestamp(caller.until, UTC).isoformat(),
                     "pinned_read": bool(read_pin and "memory.pin" in caller.actions)}
+
+        hints_folder = usage.directory()
+        if hints_folder:
+            @server.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+            def credential_hints() -> dict[str, Any]:
+                """List owner-shared usage descriptions for this project. No secrets or authority to act."""
+                try:
+                    rows = usage.hints(hints_folder, current.get())
+                except (OSError, ValueError):
+                    return {"ok": False, "error": "credential_hints_unavailable"}
+                return {"ok": True, "credentials": rows, "grants_use": False}
 
     def search_scope(scope, include_history=False):
         if intelligence.allowed_scope is not None and include_history:

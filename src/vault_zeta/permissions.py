@@ -82,6 +82,7 @@ class Caller:
     until: int
     history: Path | None
     reference: str
+    hint_audience: str
 
     def note(self, event, tool=""):
         record(self.history, "listener", self.reference, event, tool)
@@ -91,6 +92,8 @@ class Caller:
             return False
         if name in {"agent_identity", "vault_health", "vault_capabilities"}:
             return True
+        if name == "credential_hints":
+            return bool(self.project and self.hint_audience and "memory.read" in self.actions)
         if self.project and name in {"memory_lineage", "entity_get_memories"}:
             return False  # These reader tools cannot filter by project.
         return ACTIONS.get(name) in self.actions

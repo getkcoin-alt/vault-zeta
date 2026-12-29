@@ -167,6 +167,12 @@ support explicit bearer headers. This setup does not provide OAuth discovery or 
 
 ### Owner dashboard
 
+**Credentials** optionally stores external service passwords, API keys, bearer
+tokens and client secrets in a separate encrypted store. Each entry has an
+exact destination, project, environment, purpose and expiry. Owners can share
+usage details with selected approved agents. See [setup, usage and separate
+recovery](docs/security/credentials.md) before enabling this feature.
+
 **Agents** shows remote credentials, permissions, last authenticated activity and
 OAuth renewal history. Owners can revoke one grant or token at a time. This is
 opt-in and requires coordinated configuration on the issuer, MCP listeners and

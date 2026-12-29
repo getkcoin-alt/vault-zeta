@@ -10,6 +10,7 @@ The protected assets are memory content, versions, mission state, operation rece
 | Stale or conflicting updates overwrite history | SQLite transactions, revision conflicts and idempotency receipts | Shared-role receipts can collide. Tests should include independent connections and same-scope agents. |
 | Mission read crosses a data boundary | Restricted writer tools, owner-controlled mission tools | Mission IDs alone are insufficient authority. Enforce an explicit mission grant before reading a snapshot or its tasks. |
 | Logs or exports expose secrets | Ingest checks for known patterns, restricted host credentials | Pattern filters are incomplete. Keep request bodies, tokens, memory text and OAuth data out of audit logs. |
+| An agent discovers or reuses another service’s secret | [Optional credential store](credentials.md), separate key, private mounts, per-approval usage sharing and exact local target checks | Protect the owner process, restrict the plaintext usage catalog and verify key recovery independently. A trusted adapter must enforce its own destination after resolution. |
 | Disk loss, corruption or job failure | Transactions, backup manifests, physical restore comparison | Same-host copies cannot survive host loss. Verify off-host storage and credential recovery separately. |
 | Administrator changes journals or policy | OS access and service isolation | SQLite history is auditable within the host trust boundary. Cryptographic independence from a hostile administrator is outside this design. |
 

@@ -12,6 +12,7 @@ from pathlib import Path
 
 from . import history
 from .agent_policy import audit
+from .credential_hints import audience
 from .permissions import Approval, Caller, WRITER, describe
 
 KEY = re.compile(r"(oauth|token)-[a-f0-9]{64}")
@@ -210,7 +211,8 @@ class AccessDirectory:
                 if key.startswith("oauth-"):
                     actions = actions.intersection(WRITER if write_scope else {"memory.read", "mission.read"})
                 request["vault.caller"] = Caller(row["principal"], actions, policy.project,
-                                                 row.get("mission"), policy.until, self.history, key[-16:])
+                                                 row.get("mission"), policy.until, self.history, key[-16:],
+                                                 audience(key, policy.revision))
             publish(self.root / "activity" / key, {})
             return True
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
