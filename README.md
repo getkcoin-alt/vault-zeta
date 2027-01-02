@@ -212,6 +212,14 @@ an environment variable, or a user-only token file.
 Set `--mcp-oauth-url` to show the hosted OAuth URL and setup instructions for
 ChatGPT and Claude Desktop once the endpoint is configured.
 
+### Connecting from a new app
+
+The optional [app-initiated connection](docs/security/connect.md) uses one
+Streamable HTTP URL, `https://<your-host>/mcp/connect`. Add it in a compatible
+agent, sign in through the browser and choose a level of project access and
+expiry there. No dashboard visit, pasted secret or per-agent listener is
+needed. The feature is disabled until the operator configures it.
+
 ### Owner OAuth for hosted MCP
 
 The OAuth endpoint exposes read-only recall and mission tools over Streamable

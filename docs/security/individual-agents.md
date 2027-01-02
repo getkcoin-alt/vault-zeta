@@ -26,6 +26,11 @@ or the new directory. There is no vault or issuer database migration.
 
 ## Available controls
 
+[App-initiated connections](connect.md) have a separate, immutable decision
+made at OAuth sign-in. They appear in Agents with the label **Approved at
+sign-in**. Revoke and reconnect to change those permissions. The following
+edit workflow applies to the pre-existing managed listeners.
+
 On **Agents**, choose **Edit permissions**, select only the needed actions
 and set the deadline in local time. The list displays UTC. The default
 deadline is the earlier of one day and the credential expiry. Approvals

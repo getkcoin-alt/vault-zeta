@@ -152,6 +152,8 @@ class _VaultMCP(FastMCP):
     ) -> None:
         self.access = AccessDirectory.configured() if (http_token or oauth or agent_policy) else None
         self.managed = bool(self.access and self.access.managed)
+        if oauth and oauth.connect and not self.managed:
+            raise ValueError("Connect requires managed agent permissions")
         if self.managed and (not MCP_V2 or (http_token and not allowed_scope)):
             raise ValueError("Managed agents require SDK 2.x and scoped credentials or OAuth")
         self._pin = pinned
@@ -183,7 +185,9 @@ class _VaultMCP(FastMCP):
             mutates = writer and name in WRITE_TOOLS
             kwargs["meta"] = {
                 **(kwargs.get("meta") or {}),
-                "securitySchemes": [{"type": "oauth2", "scopes": self._oauth.required_scopes}],
+                "securitySchemes": [{"type": "oauth2", "scopes": (
+                    ["vault:read"] if self._oauth.connect and not mutates else self._oauth.required_scopes
+                )}],
             }
             title = OAUTH_TOOL_TITLES.get(name, name.replace("_", " ").capitalize())
             kwargs["title"] = title

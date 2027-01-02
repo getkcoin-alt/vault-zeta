@@ -347,3 +347,26 @@ async def test_out_of_project_pin_requires_separate_approval(tmp_path, managed, 
             assert (await call(session, "memory_list", scope="shared"))["error"] == "forbidden_scope"
             assert approve(managed, "Scrappy", ["memory.read"]).status_code == 200
             assert (await call(session, "memory_search", **query))["error"] == "forbidden_scope"
+
+
+def test_app_initiated_consent_is_visible_and_revocable(tmp_path, managed, monkeypatch):
+    managed.app.state.mcp_oauth_url = ORIGIN + "/mcp/oauth"
+    monkeypatch.delenv("VAULT_ZETA_CONNECT_PROJECT", raising=False)
+    assert "/mcp/connect" not in managed.get("/dashboard/connect").text
+    monkeypatch.setenv("VAULT_ZETA_CONNECT_PROJECT", "project")
+    guide = managed.get("/dashboard/connect").text
+    assert "Copy setup prompt" in guide and ORIGIN + "/mcp/connect" in guide
+    key = "oauth-" + secrets.token_hex(32)
+    now = int(time.time())
+    decision = {"project": "project", "actions": ["memory.read"], "until": now + 3600,
+                "revision": secrets.token_hex(16), "name": "fresh.example"}
+    row = {
+        "key": key, "name": decision["name"], "method": "OAuth", "issued": now,
+        "read_vault": False, "write_scope": None, "scope": "project", "permissions": "memory.read",
+        "expires": decision["until"], "connect": decision,
+    }
+    (tmp_path / "oauth/connections.json").write_text(json.dumps([row]))
+    page = managed.get(AGENTS).text
+    assert "Approved at sign-in" in page and "memory.read" in page and "data-policy=" not in page
+    assert managed.post(REVOKE, headers=HEADERS, json=confirmation(managed, row["name"])).status_code == 200
+    assert (tmp_path / "revoked" / key).exists()

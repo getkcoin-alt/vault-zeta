@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
+import { exerciseConnect } from './connect-check.mjs';
 
 const issuer = 'https://vault.example.test';
 const reader = issuer + '/mcp/oauth';
@@ -25,14 +26,15 @@ const claude = {
 };
 
 function localRequest(port, jar, path, form) {
-  const body = form ? new URLSearchParams(form).toString() : null;
+  const registration = path === '/oauth/register';
+  const body = form ? (registration ? JSON.stringify(form) : new URLSearchParams(form).toString()) : null;
   const headers = {
     host: new URL(issuer).host, 'x-forwarded-proto': 'https',
     cookie: [...jar].map(([key, value]) => key + '=' + value).join('; '),
   };
   if (body !== null) {
     Object.assign(headers, {
-      'content-type': 'application/x-www-form-urlencoded',
+      'content-type': registration ? 'application/json' : 'application/x-www-form-urlencoded',
       'content-length': Buffer.byteLength(body),
     });
     if (path.startsWith('/oauth/interaction/')) headers.origin = issuer;
@@ -60,7 +62,7 @@ function localRequest(port, jar, path, form) {
   });
 }
 
-async function verifyIssuer(t, scopedWriterEnabled, useSignedClient = false, dashboard = false) {
+async function verifyIssuer(t, scopedWriterEnabled, useSignedClient = false, dashboard = false, connect = false) {
   const clientKeys = useSignedClient && generateKeyPairSync('rsa', { modulusLength: 2048 });
   const client = useSignedClient ? {
     ...claude, client_id: 'https://chatgpt.com/oauth/client.json', client_name: 'ChatGPT test fixture',
@@ -98,7 +100,30 @@ async function verifyIssuer(t, scopedWriterEnabled, useSignedClient = false, das
     writeFile(join(dir, 'signing-key'), JSON.stringify(jwk), { mode: 0o600 }),
     // Stub only remote client metadata and public keys. All issuer, browser-form, and token
     // exchanges below use the actual Node HTTP server and oidc-provider.
-    writeFile(fetchHook, `globalThis.fetch = async (url) => {
+    writeFile(fetchHook, `import https from 'node:https';
+    import { syncBuiltinESMExports } from 'node:module';
+    import { Readable } from 'node:stream';
+    import { EventEmitter } from 'node:events';
+    // Stub only the outbound TLS transport for the third-party metadata fixture.
+    https.request = (url, options, callback) => {
+      if (url !== 'https://new.example/client.json' || !options.lookup || options.agent !== false) {
+        throw Error('Unexpected metadata request');
+      }
+      const request = new EventEmitter();
+      request.end = () => {
+        const response = Readable.from([Buffer.from(JSON.stringify({
+          client_id: url, token_endpoint_auth_method: 'none',
+          redirect_uris: ['https://new.example/callback'], grant_types: ['authorization_code','refresh_token'],
+          response_types: ['code'], client_name: 'Ignore this name',
+        }))]);
+        response.statusCode = 200;
+        response.headers = {'content-type':'application/json'};
+        callback(response);
+      };
+      return request;
+    };
+    syncBuiltinESMExports();
+    globalThis.fetch = async (url) => {
       const documents = ${JSON.stringify(documents)};
       if (!Object.hasOwn(documents, String(url))) throw Error('Unexpected outbound URL');
       return new Response(JSON.stringify(documents[String(url)]), {
@@ -117,19 +142,22 @@ async function verifyIssuer(t, scopedWriterEnabled, useSignedClient = false, das
     VAULT_ZETA_OAUTH_ISSUER: issuer };
   delete env.VAULT_ZETA_ACCESS_DIR;
   delete env.VAULT_ZETA_REQUIRE_APPROVAL;
+  delete env.VAULT_ZETA_CONNECT_PROJECT;
   if (dashboard) {
     env.VAULT_ZETA_ACCESS_DIR = dir;
     await mkdir(join(dir, 'agents'));
     await mkdir(join(dir, 'activity'));
     await mkdir(join(dir, 'oauth'));
     await mkdir(join(dir, 'revoked'));
-    if (process.env.VAULT_ZETA_TEST_DASHBOARD === '1') {
+    if (connect || process.env.VAULT_ZETA_TEST_DASHBOARD === '1') {
       await mkdir(join(dir, 'policies'), { mode: 0o750 });
       env.VAULT_ZETA_REQUIRE_APPROVAL = '1';
     }
   }
   delete env.VAULT_ZETA_OAUTH_WRITE_MEMORY_SCOPE;
   if (scopedWriterEnabled) env.VAULT_ZETA_OAUTH_WRITE_MEMORY_SCOPE = vaultScope;
+  // Also run both existing approved clients with public onboarding enabled.
+  if (env.VAULT_ZETA_REQUIRE_APPROVAL) env.VAULT_ZETA_CONNECT_PROJECT = vaultScope;
   const child = spawn(process.execPath, ['--import', fetchHook, fileURLToPath(serverPath)], {
     env,
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -158,6 +186,14 @@ async function verifyIssuer(t, scopedWriterEnabled, useSignedClient = false, das
     }
   }
   assert.equal(metadata?.status, 200, stderr);
+  if (connect) {
+    const publicKey = createPublicKey(privateKey).export({ format: 'jwk' });
+    await exerciseConnect({ issuer, dir, env, password, publicKey, vaultScope, metadata, port,
+      request: (jar, path, form) => localRequest(port, jar, path, form) });
+    assert.ok(!stdout.includes(password) && !stderr.includes(password));
+    return;
+  }
+  if (!env.VAULT_ZETA_CONNECT_PROJECT) assert.ok(!JSON.parse(metadata.body).registration_endpoint);
 
   function exerciseAgent(token, resource, stage) {
     const result = spawnSync('python', ['tests/issuer_dashboard_check.py'], {
@@ -314,6 +350,9 @@ async function verifyIssuer(t, scopedWriterEnabled, useSignedClient = false, das
     await authorize(writer, 'vault:read vault:write', true);
   }
 }
+
+test('Fresh clients connect with only owner consent, scoped access, renewal and revocation',
+  { timeout: 90000 }, t => verifyIssuer(t, true, false, true, true));
 
 test('OAuth issuer separates read and scoped write consent, audiences and token grants', { timeout: 20000 },
   t => verifyIssuer(t, true));

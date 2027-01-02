@@ -375,6 +375,21 @@ def connect_page(request: Request) -> HTMLResponse:
     url = request.app.state.mcp_url
     if request.app.state.access and request.app.state.access.managed:
         oauth_url = request.app.state.mcp_oauth_url
+        setup = ""
+        if oauth_url and os.getenv("VAULT_ZETA_CONNECT_PROJECT"):
+            connect = escape("https://" + urlsplit(oauth_url).netloc + "/mcp/connect")
+            setup = (
+                '<section class="panel endpoint"><h2>Connect from your AI app</h2>'
+                '<p class="summary">Add this MCP URL in the app and sign in. Choose permissions and expiry '
+                'during sign-in. No separate dashboard approval is needed for this URL.</p>'
+                f'<code id="connect-url">{connect}</code><div class="actions">'
+                '<button type="button" data-copy-url="connect-url">Copy MCP URL</button>'
+                '<button class="secondary" data-prompt="onboarding">Copy setup prompt</button></div>'
+                f'<template id="prompt-onboarding">Connect Vault Zeta at {connect} using Streamable HTTP '
+                'and OAuth. Open the native sign-in flow for me. Never request a password or token in chat. '
+                'If you cannot configure MCP, show me where to add this URL. Once connected, call agent_identity '
+                'and report only the project, permitted actions and expiry. Do not write anything.</template></section>'
+            )
         endpoint = (
             f'<section class="panel endpoint"><h2>Reader · OAuth MCP URL</h2><code id="oauth-url">{escape(oauth_url)}</code>'
             '<div class="actions"><button type="button" data-copy-url="oauth-url">Copy OAuth URL</button>'
@@ -386,7 +401,7 @@ def connect_page(request: Request) -> HTMLResponse:
             '</textarea></label><button>Done</button></form></dialog>'
         ) if oauth_url else ""
         return layout("Connect", "connect", (
-            '<h1>Connect an agent</h1><p class="lead">Give each app its own credential. '
+            f'<h1>Connect an agent</h1>{setup}<p class="lead">Give each app its own credential. '
             'For OAuth, sign in from the app first. For bearer access, use a dedicated listener '
             'and keep its token in that app’s private settings.</p>'
             '<div class="panels connector-guide"><section class="panel"><h2>Find knowledge across projects</h2>'
@@ -401,7 +416,7 @@ def connect_page(request: Request) -> HTMLResponse:
             'Select a matching connector. Signing in again cannot widen its scope.</p>'
             '<p class="summary">If owner approval has expired, review it in Agents. If OAuth consent '
             'has expired, sign in through the app and approve the new grant.</p></section>'
-            f'{endpoint}<p>Open <a href="/dashboard/agents">Agents</a>, choose Edit permissions, '
+            f'{endpoint}<p>For the separate reader or project connector, open <a href="/dashboard/agents">Agents</a>, choose Edit permissions, '
             'then set the project, operations and expiry. Retry the connection after approval.</p>'
         ))
     if not url:
