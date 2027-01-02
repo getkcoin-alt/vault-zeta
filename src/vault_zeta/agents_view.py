@@ -67,6 +67,8 @@ def deadline(row, now):
 
 
 def connector(row):
+    if "connect" in row:
+        return "Approved at sign-in"
     if row["method"] != "OAuth":
         return "Dedicated credential"
     if row.get("write_scope"):
@@ -143,6 +145,8 @@ def permission_settings(state, row, now):
         detail += f'<small>Access until {stamp(approval.until)}</small>'
     if inactive(row, now):
         return detail
+    if "connect" in row:
+        return detail + "<small>To change access, revoke this connection and sign in again.</small>"
     settings = {
         "confirm": confirmation(state, row, "permissions"), "principal": row["principal"],
         "ceiling": row["ceiling"], "fixed": row["project"], "expires": row["expires"],

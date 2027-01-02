@@ -141,3 +141,81 @@ def test_opt_in_oauth_writer_requires_both_scopes_and_the_scope_bound_audience(t
         assert saved["ok"]
         assert call("memory_search", {"query": "fixture"})["memories"][0]["id"] == saved["id"]
         assert call("memory_search", {"query": "Private"})["count"] == 0
+
+
+def test_connect_rejects_unmanaged_missing_and_wrong_project(tmp_path, monkeypatch):
+    resource = ISSUER + "/mcp/connect"
+    public = tmp_path / "public.json"
+    private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    public.write_text(jwt.algorithms.RSAAlgorithm.to_jwk(private.public_key()))
+    monkeypatch.delenv("VAULT_ZETA_CONNECT_PROJECT", raising=False)
+    with pytest.raises(ValueError, match="same project"):
+        OAuthResource.load(ISSUER, resource, public, write_memory_scope="project")
+    monkeypatch.setenv("VAULT_ZETA_CONNECT_PROJECT", "project")
+    with pytest.raises(ValueError, match="same project"):
+        OAuthResource.load(ISSUER, resource, public, write_memory_scope="other")
+    with pytest.raises(ValueError, match="same project"):
+        OAuthResource.load(ISSUER, resource, public)
+    settings = OAuthResource.load(ISSUER, resource, public, write_memory_scope="project")
+    with pytest.raises(ValueError, match="managed"):
+        create_server(str(tmp_path / "vault.db"), oauth=settings)
+
+
+def test_connect_requires_matching_signed_consent_and_live_access(tmp_path, monkeypatch):
+    from vault_zeta.access import AccessDirectory
+
+    monkeypatch.setenv("VAULT_ZETA_ACCESS_DIR", str(tmp_path))
+    monkeypatch.setenv("VAULT_ZETA_REQUIRE_APPROVAL", "1")
+    monkeypatch.setenv("VAULT_ZETA_CONNECT_PROJECT", "project")
+    for folder in ("agents", "oauth", "revoked", "policies", "activity"):
+        (tmp_path / folder).mkdir(mode=0o700)
+    private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    public = tmp_path / "public.jwk"
+    public.write_text(jwt.algorithms.RSAAlgorithm.to_jwk(private.public_key()))
+    resource = ISSUER + "/mcp/connect"
+    verifier = OAuthResource.load(ISSUER, resource, public, write_memory_scope="project")
+    registry = AccessDirectory.configured()
+    key = "oauth-" + "1" * 64
+    now = int(time.time())
+    choice = {"name": "new.example", "project": "project", "until": now + 90,
+              "revision": "4" * 32, "actions": ["memory.read", "memory.write"]}
+    inventory = tmp_path / "oauth/connections.json"
+
+    def publish(value):
+        inventory.write_text(json.dumps([{
+            "key": key, "method": "OAuth", "read_vault": False, "write_scope": None,
+            "scope": value["project"], "name": value["name"], "expires": value["until"],
+            "connect": value,
+        }]))
+
+    def token(**fields):
+        return jwt.encode({
+            "iss": ISSUER, "aud": resource, "sub": "vault-owner", "iat": now,
+            "exp": now + 600, "scope": "vault:read vault:write", "vz_grant": key, "vz_connect": choice,
+            **fields,
+        }, private, algorithm="RS256", headers={"typ": "at+jwt"})
+
+    publish(choice)
+    ctx = {}
+    assert verifier.check(token(), registry, ctx) == 200
+    assert ctx["vault.caller"].permits("memory_store")
+    assert not ctx["vault.caller"].permits("memory_update")
+    assert verifier.check(token(vz_connect=None), registry, {}) == 401
+    assert verifier.check(token(scope="vault:read"), registry, {}) == 403
+    assert verifier.check(token(aud=RESOURCE), registry, {}) == 401
+    assert verifier.check(token(vz_grant="oauth-" + "2" * 64), registry, {}) == 401
+    assert not registry.admit(key, {}, write_scope="project")
+    with pytest.raises(ValueError):
+        registry.approve(registry.inventory()[key], ["memory.update"], "project", now + 60)
+    for alteration in (
+        {"project": "other"}, {"until": now - 1}, {"actions": ["memory.delete"]},
+        {"revision": "invalid"}, {"name": "unexpected"},
+    ):
+        changed = {**choice, **alteration}
+        publish(changed)
+        assert verifier.check(token(), registry, {}) == 401
+        if "name" not in alteration:
+            assert verifier.check(token(vz_connect=changed), registry, {}) == 401
+    publish(choice)
+    assert registry.revoke(key)
+    assert verifier.check(token(), registry, {}) == 401

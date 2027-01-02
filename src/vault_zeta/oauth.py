@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -47,7 +48,11 @@ class OAuthResource:
             or any(parsed.username is not None or parsed.query or parsed.fragment for parsed in (origin, url))
         ):
             raise ValueError("OAuth issuer and resource must use the same HTTPS origin and a dedicated MCP path")
-        if write_memory_scope is not None and resource != write_resource(issuer, write_memory_scope):
+        if resource == issuer + "/mcp/connect":
+            if (not write_memory_scope or not OAUTH_WRITE_SCOPE_PATTERN.fullmatch(write_memory_scope)
+                    or os.environ.get("VAULT_ZETA_CONNECT_PROJECT") != write_memory_scope):
+                raise ValueError("Connect requires the same project on the listener and issuer")
+        elif write_memory_scope is not None and resource != write_resource(issuer, write_memory_scope):
             raise ValueError("OAuth write resource must use the URL bound to its exact memory scope")
         if write_memory_scope is None and url.path.startswith("/mcp/oauth-write/"):
             raise ValueError("The scoped OAuth write resource requires an explicit memory scope")
@@ -62,6 +67,10 @@ class OAuthResource:
         except (jwt.PyJWTError, ValueError, OverflowError):
             raise ValueError("Invalid OAuth public verification key") from None
         return cls(issuer, resource, key, write_memory_scope)
+
+    @property
+    def connect(self) -> bool:
+        return self.resource == self.issuer + "/mcp/connect"
 
     @property
     def required_scopes(self) -> list[str]:
@@ -97,12 +106,21 @@ class OAuthResource:
         if decoded["header"].get("typ") != "at+jwt" or claims["sub"] != "vault-owner":
             return 401
         scopes = claims.get("scope", "")
-        if not isinstance(scopes, str) or not set(self.required_scopes) <= set(scopes.split()):
+        required = {READ_SCOPE} if self.connect else set(self.required_scopes)
+        if not isinstance(scopes, str) or not required <= set(scopes.split()):
             return 403
+        decision = claims.get("vz_connect")
+        if self.connect:
+            if not access or not access.managed or not isinstance(decision, dict):
+                return 401
+            if WRITE_SCOPE not in scopes.split() and decision.get("actions") != ["memory.read"]:
+                return 403
+        elif decision is not None:
+            return 401
         if access:
             key = claims.get("vz_grant")
             if not isinstance(key, str) or not key.startswith("oauth-") or not access.admit(
-                key, request, write_scope=self.write_memory_scope
+                key, request, write_scope=self.write_memory_scope, decision=decision
             ):
                 return 403 if request and request.get("vault.approval_required") else 401
         return 200

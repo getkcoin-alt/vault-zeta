@@ -1,5 +1,7 @@
 import { accessDirectory } from './access.mjs';
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { acceptsClient, choices, displayClient, fetchDocument, metadataId, ownerDecision,
+  registrationId } from './connect.mjs';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
@@ -24,6 +26,13 @@ const writeResource = writeMemoryScope
   : null;
 const resources = new Map([[resource, [readScope]]]);
 if (writeResource) resources.set(writeResource, [readScope, writeScope]);
+const project = process.env.VAULT_ZETA_CONNECT_PROJECT;
+if (project !== undefined && (!/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$/.test(project)
+    || !process.env.VAULT_ZETA_ACCESS_DIR || process.env.VAULT_ZETA_REQUIRE_APPROVAL !== '1')) {
+  throw new Error('Connect requires an exact project and managed approvals');
+}
+const connect = project ? issuer + '/mcp/connect' : null;
+if (connect) resources.set(connect, [readScope, writeScope]);
 const account = 'vault-owner';
 const credential = (name) => readFileSync(join(process.env.CREDENTIALS_DIRECTORY, name), 'utf8').trim();
 const digest = (value) => createHash('sha256').update(value).digest();
@@ -51,7 +60,7 @@ db.exec(`
 const now = () => Math.floor(Date.now() / 1000);
 const get = (row) => row && JSON.parse(row.payload);
 
-const access = accessDirectory(process.env.VAULT_ZETA_ACCESS_DIR, db, resource, writeResource, writeMemoryScope);
+const access = accessDirectory(process.env.VAULT_ZETA_ACCESS_DIR, db, resource, writeResource, writeMemoryScope, connect);
 
 class SqliteAdapter {
   constructor(model) {
@@ -60,6 +69,13 @@ class SqliteAdapter {
 
   async upsert(id, payload, expiresIn) {
     db.prepare('DELETE FROM artifacts WHERE expires_at <= ?').run(now());
+    if (this.model === 'Client') {
+      if (!connect || db.prepare("SELECT count(*) AS n FROM artifacts WHERE model='Client'").get().n >= 1000) {
+        throw new errors.InvalidClientMetadata('Registration unavailable');
+      }
+      // Unconfirmed registrations must not occupy a slot for the grant lifetime.
+      expiresIn = 3600;
+    }
     db.prepare(`
       INSERT INTO artifacts (model, id, payload, expires_at) VALUES (?, ?, ?, ?)
       ON CONFLICT (model, id) DO UPDATE SET payload = excluded.payload, expires_at = excluded.expires_at
@@ -67,6 +83,7 @@ class SqliteAdapter {
   }
 
   async find(id) {
+    if (this.model === 'Client' && !connect) return undefined;
     if (this.model === 'Grant' && access?.revoked(id)) return undefined;
     return get(db.prepare(
       'SELECT payload FROM artifacts WHERE model = ? AND id = ? AND expires_at > ?',
@@ -105,11 +122,19 @@ class SqliteAdapter {
   }
 }
 
+const consents = new SqliteAdapter('ConnectConsent');
 const provider = new Provider(issuer, {
   adapter: SqliteAdapter,
-  extraTokenClaims(_ctx, token) {
+  async extraTokenClaims(_ctx, token) {
     if (!access) return {};
     if (access.revoked(token.grantId)) throw new errors.InvalidGrant('Access revoked');
+    if (token.aud === issuer + '/mcp/connect') {
+      const choice = await consents.find(token.grantId);
+      if (!connect || !choice || choice.until <= now() || choice.project !== project) {
+        throw new errors.InvalidGrant('Owner consent unavailable');
+      }
+      return { vz_grant: access.key(token.grantId), vz_connect: choice };
+    }
     return { vz_grant: access.key(token.grantId) };
   },
   jwks: { keys: [jwk] },
@@ -130,25 +155,29 @@ const provider = new Provider(issuer, {
     devInteractions: { enabled: false },
     clientIdMetadataDocument: {
       enabled: true, ack: 'draft-03',
-      allowFetch: (_ctx, id) => clientRedirects.has(id),
-      allowClient: (_ctx, client) => client.redirectUris.length === 1
-        && client.redirectUris[0] === clientRedirects.get(client.clientId),
+      allowFetch: (_ctx, id) => clientRedirects.has(id) || Boolean(connect && metadataId(id, issuer)),
+      allowClient: (_ctx, client) => clientRedirects.has(client.clientId)
+        ? client.redirectUris.length === 1 && client.redirectUris[0] === clientRedirects.get(client.clientId)
+        : Boolean(connect && acceptsClient(client)),
     },
     resourceIndicators: {
       defaultResource: () => resource,
       useGrantedResource: () => true,
-      getResourceServerInfo(_ctx, requestedResource) {
+      getResourceServerInfo(ctx, requestedResource) {
         const scopes = resources.get(requestedResource);
-        if (!scopes) throw new errors.InvalidTarget('Unknown resource');
+        if (!scopes || (requestedResource !== connect && !clientRedirects.has(ctx.oidc.client?.clientId))) {
+          throw new errors.InvalidTarget('Unknown resource');
+        }
         return { scope: scopes.join(' '), audience: requestedResource, accessTokenTTL: 600, accessTokenFormat: 'jwt',
           jwt: { sign: { alg: 'RS256' } } };
       },
     },
-    registration: { enabled: false },
+    registration: { enabled: Boolean(connect), issueRegistrationAccessToken: false, idFactory: registrationId },
     revocation: { enabled: true },
     userinfo: { enabled: false },
   },
   routes: {
+    registration: '/oauth/register',
     authorization: '/oauth/authorize', token: '/oauth/token', jwks: '/oauth/jwks',
     revocation: '/oauth/revoke', end_session: '/oauth/logout',
   },
@@ -158,6 +187,7 @@ const provider = new Provider(issuer, {
   },
   async fetch(input, init) {
     const url = typeof input === 'string' || input instanceof URL ? String(input) : input.url;
+    if (connect && !fetchUrls.has(url) && metadataId(url, issuer)) return fetchDocument(url, init.signal);
     if (!fetchUrls.has(url)) throw new Error('Unapproved OAuth metadata URL');
     return fetch(input, { ...init, redirect: 'error' });
   },
@@ -172,11 +202,10 @@ provider.proxy = true;
 // Record successful exchanges without logging tokens, assertions or request URLs.
 provider.on('grant.success', ctx => {
   const id = ctx.oidc.client.clientId;
-  if (!clientRedirects.has(id)) return;
   access?.publish();
   console.info(JSON.stringify({
     event: 'oauth_exchange',
-    client: new URL(id).hostname,
+    client: clientRedirects.has(id) ? new URL(id).hostname : 'self-service',
     flow: ctx.oidc.params.grant_type === 'refresh_token' ? 'refresh' : 'code',
     renewable: Boolean(ctx.body?.refresh_token),
     access_seconds: ctx.body?.expires_in,
@@ -193,11 +222,13 @@ provider.use(async (ctx, next) => {
     if (typeof target === 'string' && resources.has(target)
         && (requested === undefined || typeof requested === 'string')) {
       const requestedScopes = (requested || '').split(' ').filter(value => value && value !== writeScope);
-      const scopes = new Set([...requestedScopes, ...resources.get(target)]);
+      const selfService = target === connect;
+      const writable = !selfService || !requested || requested.split(' ').includes(writeScope);
+      const scopes = new Set([...requestedScopes, ...(writable ? resources.get(target) : [readScope])]);
       const query = { ...ctx.query };
       // Some MCP clients omit offline_access. Obtain explicit owner consent
       // for a renewable connection, preserving silent requests and other prompts.
-      if (clientRedirects.has(query.client_id) && query.response_type === 'code'
+      if ((selfService || clientRedirects.has(query.client_id)) && query.response_type === 'code'
           && (query.prompt === undefined || typeof query.prompt === 'string')) {
         const prompts = new Set((query.prompt || '').split(' ').filter(Boolean));
         if (!prompts.has('none')) {
@@ -214,16 +245,26 @@ provider.use(async (ctx, next) => {
 
 function page(res, title, content, status = 200, callback) {
   const formAction = callback ? "'self' " + callback : "'self'";
+  const nonce = randomBytes(16).toString('base64');
   res.writeHead(status, {
     'Content-Type': 'text/html; charset=utf-8',
     'Cache-Control': 'no-store',
-    'Content-Security-Policy': `default-src 'none'; form-action ${formAction}; frame-ancestors 'none'; base-uri 'none'`,
+    'Content-Security-Policy': `default-src 'none'; style-src 'nonce-${nonce}'; form-action ${formAction}; frame-ancestors 'none'; base-uri 'none'`,
     // A same-origin form POST needs its Origin header for the CSRF check.
     'Referrer-Policy': 'same-origin',
     'X-Content-Type-Options': 'nosniff',
   });
   res.end(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
-<title>${title} · Vault Zeta</title><main><h1>${title}</h1>${content}</main></html>`);
+<title>${title} · Vault Zeta</title><style nonce="${nonce}">
+*{box-sizing:border-box}body{margin:0;background:#f4f7fb;color:#172438;font:16px/1.5 system-ui,sans-serif}
+main{max-width:32rem;margin:6vh auto;padding:clamp(1rem,5vw,2rem);background:white;border:1px solid #dce4ed;
+border-radius:16px;overflow-wrap:anywhere}h1{font-size:1.45rem;line-height:1.25}strong,code{color:#155c65}
+code{display:block;font-size:.86rem}fieldset{margin:1.2rem 0;border:1px solid #c6d3df;border-radius:10px}
+legend{font-weight:600}label{display:block;padding:.45rem 0}input,select,button{font:inherit;accent-color:#125e66}
+select,input[type=password]{width:100%;padding:.6rem;border-radius:6px;border:1px solid #91a3b5}
+button{border:0;background:#115966;color:white;padding:.75rem 1rem;border-radius:8px;margin:.35rem 0;cursor:pointer}
+button[value=deny]{background:#e9eef4;color:#172438}
+</style><main><strong>Vault Zeta</strong><h1>${title}</h1>${content}</main></html>`);
 }
 
 async function form(req) {
@@ -251,15 +292,28 @@ async function ownerInteraction(req, res) {
     return page(res, 'Invalid resource', 'Connect to exactly one Vault Zeta endpoint.', 400);
   }
   const writer = selectedResource === writeResource;
-  const callback = clientRedirects.get(params.client_id);
-  const clientName = params.client_id.startsWith('https://claude.ai/') ? 'Claude' : 'ChatGPT';
+  const selfService = selected === connect;
+  const trusted = clientRedirects.has(params.client_id);
+  if (!trusted && !selfService) return page(res, 'Invalid client', 'Use the Connect endpoint.', 400);
+  const app = selfService && displayClient(params.client_id, params.redirect_uri);
+  const callback = selfService ? app.origin : clientRedirects.get(params.client_id);
+  const clientName = selfService ? app.name : (params.client_id.startsWith('https://claude.ai/') ? 'Claude' : 'ChatGPT');
+  const destination = selfService
+    ? `<p>Continue only if you started this connection. Return address <code>${app.destination}</code></p>` : '';
+  const writable = params.scope?.split(' ').includes(writeScope);
   if (req.method === 'GET') {
     if (prompt.name === 'login') {
-      return page(res, 'Sign in to Vault Zeta', `<p>Continue to connect ${clientName}.</p><form method="post">
+      return page(res, 'Sign in to Vault Zeta', `<p>Continue to connect ${clientName}.</p>${destination}<form method="post">
 <label>Vault Zeta owner password <input name="password" type="password" autocomplete="current-password"
 required autofocus></label> <button>Sign in</button></form>`, 200, callback);
     }
     if (prompt.name === 'consent' && session?.accountId === account) {
+      if (selfService) {
+        return page(res, `Connect ${clientName}`, `${destination}<form method="post">
+          ${choices(project, writable)}
+          <button name="action" value="allow">Allow and connect</button>
+          <button name="action" value="deny">Cancel</button></form>`, 200, callback);
+      }
       const description = writer
         ? `Allow this app to read, create, and version live memories in the ${writeMemoryScope} scope.`
         : 'Allow this app to read memories and mission context from this Vault Zeta server.';
@@ -286,6 +340,24 @@ required autofocus></label> <button>Sign in</button></form>`, 200, callback);
         return provider.interactionFinished(req, res, { error: 'access_denied' }, { mergeWithLastSubmission: false });
       }
       if (fields.get('action') === 'allow') {
+        if (selfService) {
+          const decision = ownerDecision(fields, project, writable, now());
+          if (!decision) return page(res, 'Invalid permissions', 'Review access and try again.', 400, callback);
+          // Separate each decision, even if the browser already has an issuer session.
+          const grant = new provider.Grant({ accountId: account, clientId: params.client_id });
+          if (prompt.details.missingOIDCScope) grant.addOIDCScope(prompt.details.missingOIDCScope.join(' '));
+          grant.addResourceScope(connect, decision.actions.includes('memory.write') ? 'vault:read vault:write' : 'vault:read');
+          if (writable && decision.actions.length === 1) grant.rejectResourceScope(connect, writeScope);
+          const id = await grant.save();
+          if (params.client_id.startsWith('vz-')) {
+            db.prepare("UPDATE artifacts SET expires_at=? WHERE model='Client' AND id=? AND expires_at>?")
+              .run(now() + 31 * 86400, params.client_id, now());
+          }
+          await consents.upsert(id, { ...decision, name: app.name }, 30 * 86400);
+          console.info(JSON.stringify({ event: 'connect_consent', reference: access.key(id).slice(-16),
+            actions: decision.actions, until: decision.until }));
+          return provider.interactionFinished(req, res, { consent: { grantId: id } }, { mergeWithLastSubmission: true });
+        }
         const grant = grantId ? await provider.Grant.find(grantId)
           : new provider.Grant({ accountId: account, clientId: params.client_id });
         if (prompt.details.missingOIDCScope) grant.addOIDCScope(prompt.details.missingOIDCScope.join(' '));

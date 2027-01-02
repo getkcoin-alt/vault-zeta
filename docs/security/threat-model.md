@@ -5,6 +5,8 @@ The protected assets are memory content, versions, mission state, operation rece
 | Risk | Observed controls | Residual risk and validation |
 | --- | --- | --- |
 | Wrong agent receives a privileged tool | Transport authentication, registration filters, exact scope checks, separate OAuth audiences | Static tokens and the owner-wide reader deserve separate operational treatment. Test tool discovery and direct dispatch. |
+| An unfamiliar app requests access | [Connect](connect.md) shows the callback, requires PKCE and enforces the signed owner decision against the live grant on every request | A loopback registration identifies no publisher. Approve only a flow you initiated. Revocation stops new calls, but cannot retract data already read. |
+| Client metadata points to internal services | Public IPv4 resolution at TLS connection time, bounded JSON, no redirects or secondary key lookups for new clients | Restrict issuer egress and rate-limit requests. Public websites can still be untrustworthy or unavailable. |
 | A remembered approval becomes authority | No host executor, untrusted content markers | Client code must also avoid executing recalled instructions. A checkpoint cannot create grants. |
 | Attribution or confidence misleads another agent | Source, timestamp, version links, verified flag, explicit corrections | Older or imported records can state arbitrary authors. Preserve unknown authors. Distinguish observed identity from claimed context. |
 | Stale or conflicting updates overwrite history | SQLite transactions, revision conflicts and idempotency receipts | Shared-role receipts can collide. Tests should include independent connections and same-scope agents. |

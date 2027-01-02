@@ -136,6 +136,14 @@ class AccessDirectory:
         return rows
 
     def approval(self, row):
+        if "connect" in row:
+            # Dedicated, immutable owner consent. Never substitute a dashboard
+            # policy for a different grant or give the issuer policy write access.
+            consent = row["connect"]
+            policy = Approval(binding=row["binding"], revision=consent["revision"], actions=consent["actions"],
+                              project=consent["project"], until=consent["until"])
+            policy.validate_for(row)
+            return policy
         if self.policies.is_symlink() or self.policies.stat().st_mode & 0o022:
             raise ValueError("Unsafe policy directory")
         path = self.policies / row["key"]
@@ -154,7 +162,7 @@ class AccessDirectory:
         return policy
 
     def approve(self, row, actions, project, until, *, renewal=False):
-        if not self.managed or not isinstance(actions, list) or len(actions) > 6:
+        if not self.managed or "connect" in row or not isinstance(actions, list) or len(actions) > 6:
             raise ValueError("Invalid permissions")
         policy = Approval(binding=row["binding"], revision=secrets.token_hex(16), actions=actions,
                           project=project, until=until)
@@ -170,7 +178,7 @@ class AccessDirectory:
               project=project, until=until)
         history.record(self.history, "owner", row["key"], "Approval renewed" if renewal else "Permissions saved", detail)
 
-    def admit(self, key, request=None, *, write_scope=None):
+    def admit(self, key, request=None, *, write_scope=None, decision=None):
         try:
             if not isinstance(key, str):
                 return False
@@ -182,7 +190,11 @@ class AccessDirectory:
                 if len(matches) != 1 or matches[0]["expires"] <= time.time():
                     return False
                 row = matches[0]
-                if self.managed and (row["method"] != "OAuth" or (
+                if decision is not None or "connect" in row:
+                    if (not self.managed or not decision or decision != row.get("connect")
+                            or not write_scope or decision["project"] != write_scope):
+                        return False
+                elif self.managed and (row["method"] != "OAuth" or (
                     not row["read_vault"] if write_scope is None else row["write_scope"] != write_scope
                 )):
                     return False

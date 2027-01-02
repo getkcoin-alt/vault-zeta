@@ -37,7 +37,18 @@ def binding(row):
 
 def describe(row):
     """Normalize issuer and operator ceilings without parsing presentation strings."""
-    if row["method"] == "OAuth":
+    if "connect" in row:
+        decision = row["connect"]
+        if (row["method"] != "OAuth" or row["read_vault"] is not False or row["write_scope"] is not None
+                or not isinstance(decision, dict) or not decision["project"]
+                or decision["project"] != row["scope"] or decision["name"] != row["name"]
+                or decision["until"] != row["expires"] or decision["actions"] not in (
+                    ["memory.read"], ["memory.read", "memory.write"],
+                    ["memory.read", "memory.write", "memory.update"])):
+            raise ValueError("Invalid project consent")
+        row.update(project=decision["project"], ceiling=sorted(decision["actions"]),
+                   principal="oauth/" + row["key"][6:])
+    elif row["method"] == "OAuth":
         read, project = row["read_vault"], row["write_scope"]
         if type(read) is not bool or not (read or project):
             raise ValueError("Invalid OAuth resources")

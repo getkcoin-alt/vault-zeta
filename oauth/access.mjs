@@ -8,7 +8,7 @@ function key(id) {
   return 'oauth-' + createHash('sha256').update('vault-zeta:grant:' + id).digest('hex');
 }
 
-export function accessDirectory(root, db, reader, writer, memoryScope) {
+export function accessDirectory(root, db, reader, writer, memoryScope, connect) {
   if (root === undefined) return null;
   const denied = join(root, 'revoked');
   if (!isAbsolute(root) || !statSync(denied).isDirectory()) throw new Error('Invalid access directory');
@@ -40,16 +40,25 @@ export function accessDirectory(root, db, reader, writer, memoryScope) {
       const scopes = JSON.parse(grant.resources || '{}');
       const read = scopes[reader]?.split(' ').includes('vault:read');
       const write = writer && scopes[writer]?.split(' ').includes('vault:write');
-      if (!read && !write) continue;
-      const host = new URL(grant.client).hostname;
-      const name = ({ 'chatgpt.com': 'ChatGPT', 'claude.ai': 'Claude' })[host] || host;
+      let decision;
+      if (connect && scopes[connect]?.split(' ').includes('vault:read')) {
+        const saved = db.prepare(
+          "SELECT payload FROM artifacts WHERE model='ConnectConsent' AND id=?",
+        ).get(grant.id);
+        if (!saved || read || write) continue;
+        decision = JSON.parse(saved.payload);
+      } else if (!read && !write) continue;
+      const name = decision?.name || ({ 'chatgpt.com': 'ChatGPT', 'claude.ai': 'Claude' })[new URL(grant.client).hostname];
+      if (!name) continue;
       rows.push({
         key: key(grant.id), name, method: 'OAuth', issued: grant.issued,
         read_vault: Boolean(read), write_scope: write ? memoryScope : null,
-        permissions: [read && 'Read memories and missions', write && 'Read, create, update'].filter(Boolean).join(' + '),
-        scope: [read && 'Entire vault', write && memoryScope].filter(Boolean).join(' + '),
-        expires: grant.expires_at, renewed: grant.renewed,
-        renew: grant.renew ? Math.min(grant.renew, grant.expires_at) : null,
+        permissions: decision?.actions.join(', ') ??
+          [read && 'Read memories and missions', write && 'Read, create, update'].filter(Boolean).join(' + '),
+        scope: decision?.project ?? [read && 'Entire vault', write && memoryScope].filter(Boolean).join(' + '),
+        ...(decision && { connect: decision }),
+        expires: decision?.until ?? grant.expires_at, renewed: grant.renewed,
+        renew: grant.renew ? Math.min(grant.renew, decision?.until ?? grant.expires_at) : null,
       });
     }
     const target = join(root, 'oauth', 'connections.json');
